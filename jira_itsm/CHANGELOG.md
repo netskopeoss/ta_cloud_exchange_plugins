@@ -1,3 +1,7 @@
+# 2.4.0 (Requires minimum Cloud Exchange version 6.1.0)
+## Added
+- Added support for configuring plugin authentication using Atlassian Service Accounts.
+
 # 2.3.0
 ## Added
 - Added support for mapping custom status fields.

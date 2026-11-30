@@ -45,7 +45,9 @@ from .constants import (
     DEFAULT_WAIT_TIME,
     MAX_API_CALLS,
     MODULE_NAME,
-    PLATFORM_NAME
+    OAUTH_TOKEN_URL,
+    PLATFORM_NAME,
+    TENANT_INFO_ENDPOINT
 )
 
 
@@ -113,6 +115,9 @@ class JiraITSMPluginHelper(object):
         proxies=None,
         is_handle_error_required=True,
         is_validation=False,
+        regenerate_auth_token=False,
+        auth_refresher=None,
+        is_oauth=False,
     ):
         """API helper to perform API request on ThirdParty platform \
         and captures all the possible errors for requests.
@@ -133,6 +138,16 @@ class JiraITSMPluginHelper(object):
             should handle the status codes. Defaults to True.
             is_validation (bool, optional): Does this request coming from
             validate method?. Defaults to False.
+            regenerate_auth_token (bool, optional): Should a 401 trigger an
+            access token regeneration followed by a single retry? Only
+            meaningful for the OAuth 2.0 authentication method.
+            Defaults to False.
+            auth_refresher (callable, optional): Callable returning a freshly
+            minted Authorization header. Invoked only on a 401 when
+            regenerate_auth_token is True. Defaults to None.
+            is_oauth (bool, optional): Is the active credential the OAuth
+            2.0 method? Tailors the 401/403 resolution message to Client ID
+            and Client Secret. Defaults to False.
 
         Returns:
             dict: Response dictionary.
@@ -165,6 +180,45 @@ class JiraITSMPluginHelper(object):
                     f"{self.log_prefix}: Received API Response for "
                     f"{logger_msg}. Status Code={status_code}."
                 )
+                if (
+                    status_code == 401
+                    and regenerate_auth_token
+                    and auth_refresher is not None
+                ):
+                    # OAuth 2.0 access tokens are cached without any expiry
+                    # tracking, so an expired or revoked token surfaces here.
+                    # Force-mint a new one and retry the request exactly once
+                    # (regenerate_auth_token=False on the retry), so genuinely
+                    # bad credentials surface as a 401 instead of looping.
+                    #
+                    # This runs on the validation path too. Enabling a
+                    # configuration validates it, so skipping regeneration
+                    # here would leave a configuration whose cached token has
+                    # expired unable to be re-enabled at all: the token can
+                    # only be refreshed by running, and running requires the
+                    # validation that the stale token fails.
+                    self.logger.info(
+                        f"{self.log_prefix}: Received exit code 401 while "
+                        f"{logger_msg}. Regenerating the access token and "
+                        "retrying the request once."
+                    )
+                    headers.update(auth_refresher())
+                    return self.api_helper(
+                        logger_msg=logger_msg,
+                        url=url,
+                        method=method,
+                        params=params,
+                        data=data,
+                        files=files,
+                        headers=headers,
+                        json=json,
+                        verify=verify,
+                        proxies=proxies,
+                        is_handle_error_required=is_handle_error_required,
+                        is_validation=is_validation,
+                        regenerate_auth_token=False,
+                        is_oauth=is_oauth,
+                    )
                 if (
                     status_code == 429
                     or 500 <= status_code <= 600
@@ -214,7 +268,9 @@ class JiraITSMPluginHelper(object):
                     time.sleep(retry_after)
                 else:
                     return (
-                        self.handle_error(response, logger_msg, is_validation)
+                        self.handle_error(
+                            response, logger_msg, is_validation, is_oauth
+                        )
                         if is_handle_error_required
                         else response
                     )
@@ -350,6 +406,7 @@ class JiraITSMPluginHelper(object):
         resp: requests.models.Response,
         logger_msg: str,
         is_validation: bool = False,
+        is_oauth: bool = False,
     ):
         """Handle the different HTTP response code.
 
@@ -358,6 +415,10 @@ class JiraITSMPluginHelper(object):
             returned from API call.
             logger_msg: logger message.
             is_validation : API call from validation method or not
+            is_oauth (bool): Is the active credential the OAuth 2.0
+            method? Defaults to False. Tailors the 401/403 resolution
+            message to Client ID and Client Secret instead of Email
+            Address and API Token.
         Returns:
             dict: Returns the dictionary of response JSON
             when the response code is 200.
@@ -366,6 +427,10 @@ class JiraITSMPluginHelper(object):
         """
         status_code = resp.status_code
         validation_msg = "Validation error occurred, "
+        credential_fields = (
+            "Client ID and Client Secret" if is_oauth
+            else "Email Address and API Token"
+        )
         error_dict = {
             400: "Received exit code 400, Bad Request",
             403: "Received exit code 403, Forbidden",
@@ -373,6 +438,10 @@ class JiraITSMPluginHelper(object):
             404: "Received exit code 404, Resource not found",
         }
         if is_validation:
+            permission_subject = (
+                "the Service Account associated with the Client ID"
+                if is_oauth else "Email Address"
+            )
             error_dict = {
                 400: (
                     "Received exit code 400, Bad Request, "
@@ -381,13 +450,13 @@ class JiraITSMPluginHelper(object):
                 ),
                 401: (
                     "Received exit code 401, Unauthorized, "
-                    "Verify Email Address and API Token provided in "
+                    f"Verify {credential_fields} provided in "
                     "the Authentication parameters."
                 ),
                 403: (
                     "Received exit code 403, Forbidden, "
-                    "Verify permission for Email Address provided in "
-                    "the Authentication parameters."
+                    f"Verify permission for {permission_subject} provided "
+                    "in the Authentication parameters."
                 ),
                 404: (
                     "Received exit code 404, Resource not found, "
@@ -417,7 +486,7 @@ class JiraITSMPluginHelper(object):
                 err_msg = err_msg + " while " + logger_msg + "."
                 if status_code == 401:
                     err_msg = (
-                        f"{err_msg} Verify Email Address and API Token "
+                        f"{err_msg} Verify {credential_fields} "
                         "provided in Authentication parameters."
                     )
                 self.logger.error(
@@ -441,22 +510,6 @@ class JiraITSMPluginHelper(object):
             )
             raise JiraITSMPluginException(err_msg)
 
-    def get_auth_params(self, configuration: Dict) -> Dict:
-        """Get Configuration params.
-
-        Args:
-            configuration (Dict): Configuration parameter dictionary.
-
-        Returns:
-            Tuple: Tuple containing Instance URL, Email and API Token.
-        """
-        auth_params = configuration.get("auth", {})
-        return (
-            auth_params.get("url", "").strip().strip("/"),
-            auth_params.get("email", "").strip(),
-            auth_params.get("api_token", ""),
-        )
-
     def basic_auth(self, email, api_token):
         """Generate Basic Auth token.
 
@@ -479,3 +532,122 @@ class JiraITSMPluginHelper(object):
                 details=str(traceback.format_exc()),
             )
             raise JiraITSMPluginException(err_msg)
+
+    def bearer_auth(self, access_token: str) -> Dict:
+        """Generate the Authorization header for an OAuth 2.0 access token.
+
+        Args:
+            access_token (str): OAuth 2.0 access token.
+
+        Returns:
+            Dict: Headers containing the Bearer token.
+        """
+        return {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        }
+
+    def get_cloud_id(
+        self,
+        url: str,
+        verify: bool = True,
+        proxies: Dict = None,
+        is_validation: bool = False,
+    ) -> str:
+        """Derive the Cloud ID of the Jira Cloud instance.
+
+        Service account credentials (both the scoped API token and the OAuth
+        2.0 credential) must reach Jira through the api.atlassian.com gateway,
+        which is addressed by Cloud ID. It is resolved from the configured
+        instance URL using the unauthenticated tenant info endpoint, so no
+        user input is required.
+
+        Args:
+            url (str): Jira Cloud instance URL.
+            verify (bool): Verify SSL. Defaults to True.
+            proxies (Dict): Proxies. Defaults to None.
+            is_validation (bool): Is this a validation call? Defaults to False.
+
+        Returns:
+            str: Cloud ID of the Jira Cloud instance.
+        """
+        response = self.api_helper(
+            logger_msg=f"fetching Cloud ID from {PLATFORM_NAME}",
+            url=url + TENANT_INFO_ENDPOINT,
+            method="GET",
+            verify=verify,
+            proxies=proxies,
+            is_handle_error_required=True,
+            is_validation=is_validation,
+        )
+        cloud_id = (response or {}).get("cloudId", "")
+        if not cloud_id:
+            err_msg = (
+                f"Unable to fetch the Cloud ID of the {PLATFORM_NAME} "
+                "instance. Verify the Jira Cloud Instance URL provided in "
+                "the Authentication parameters."
+            )
+            self.logger.error(
+                message=f"{self.log_prefix}: {err_msg}",
+                details=str(response),
+            )
+            raise JiraITSMPluginException(err_msg)
+        return cloud_id
+
+    def get_oauth_token(
+        self,
+        client_id: str,
+        client_secret: str,
+        verify: bool = True,
+        proxies: Dict = None,
+        is_validation: bool = False,
+    ) -> str:
+        """Generate an OAuth 2.0 access token using client credentials grant.
+
+        The token response also carries an 'expires_in' value which is
+        intentionally ignored: the token is cached without any expiry
+        tracking and is re-minted by the 401 force-mint-and-retry-once path
+        implemented in api_helper.
+
+        Args:
+            client_id (str): Client ID of the service account credential.
+            client_secret (str): Client Secret of the service account
+            credential.
+            verify (bool): Verify SSL. Defaults to True.
+            proxies (Dict): Proxies. Defaults to None.
+            is_validation (bool): Is this a validation call? Defaults to False.
+
+        Returns:
+            str: OAuth 2.0 access token.
+        """
+        response = self.api_helper(
+            logger_msg=f"generating access token for {PLATFORM_NAME}",
+            url=OAUTH_TOKEN_URL,
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "client_credentials",
+            },
+            verify=verify,
+            proxies=proxies,
+            is_handle_error_required=True,
+            is_validation=is_validation,
+            is_oauth=True,
+        )
+        access_token = (response or {}).get("access_token", "")
+        if not access_token:
+            # The response body is deliberately not logged, it carries the
+            # access token when the call succeeds.
+            err_msg = (
+                f"Unable to generate the access token for {PLATFORM_NAME}. "
+                "Verify the Client ID and Client Secret provided in the "
+                "Authentication parameters."
+            )
+            self.logger.error(f"{self.log_prefix}: {err_msg}")
+            raise JiraITSMPluginException(err_msg)
+        return access_token

@@ -1,0 +1,292 @@
+{
+    "name": "ManageEngine Endpoint Central",
+    "id": "manageengine_endpoint_central_ztre",
+    "version": "1.0.0",
+    "module": "CRE",
+    "minimum_version": "7.0.0",
+    "netskope": false,
+    "description": "This plugin fetches Devices from the 'Agent > Scope of Management > Computers' page of ManageEngine Endpoint Central Cloud. This plugin supports the 'Network Qurantine / Unblock Device (EDR)', 'Add/Update Custom Field Value', 'Remove Custom Field Value', 'Device Group Management (MDM)' and 'User Group Management (MDM)' actions.",
+    "configuration": [
+        {
+            "label": "ManageEngine Endpoint Central Region",
+            "key": "region",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "United States",
+                    "value": "us"
+                },
+                {
+                    "key": "Europe",
+                    "value": "eu"
+                },
+                {
+                    "key": "India",
+                    "value": "in"
+                },
+                {
+                    "key": "Australia",
+                    "value": "au"
+                },
+                {
+                    "key": "China",
+                    "value": "cn"
+                },
+                {
+                    "key": "Japan",
+                    "value": "jp"
+                },
+                {
+                    "key": "Canada",
+                    "value": "ca"
+                },
+                {
+                    "key": "United Kingdom",
+                    "value": "uk"
+                },
+                {
+                    "key": "Saudi Arabia",
+                    "value": "sa"
+                },
+                {
+                    "key": "Custom",
+                    "value": "custom"
+                }
+            ],
+            "default": "us",
+            "mandatory": true,
+            "description": "Data center your ManageEngine Endpoint Central Cloud tenant is hosted in. It is the one the console URL shows when you sign in, for example endpointcentral.manageengine.eu is Europe. The region decides both the Endpoint Central API URL and the Zoho Accounts server used for authentication, so the two can never be mismatched. Select 'Custom' for a data center that is not listed, and enter both URLs yourself."
+        },
+        {
+            "label": "Custom Endpoint Central URL",
+            "key": "custom_base_url",
+            "type": "text",
+            "default": "",
+            "mandatory": false,
+            "placeholder": "https://endpointcentral.manageengine.com",
+            "description": "Required only when the region is 'Custom'. Enter the https URL of your Endpoint Central Cloud tenant with no path, e.g. https://endpointcentral.manageengine.com.",
+            "condition": {
+                "key": "region",
+                "values": [
+                    "custom"
+                ]
+            }
+        },
+        {
+            "label": "Custom Accounts Server URL",
+            "key": "custom_accounts_url",
+            "type": "text",
+            "default": "",
+            "mandatory": false,
+            "placeholder": "https://accounts.zoho.com",
+            "description": "Required only when the region is 'Custom'. Enter the https URL of the Zoho Accounts server of the same data center, with no path, e.g. https://accounts.zoho.com.",
+            "condition": {
+                "key": "region",
+                "values": [
+                    "custom"
+                ]
+            }
+        },
+        {
+            "label": "Client ID",
+            "key": "client_id",
+            "type": "text",
+            "default": "",
+            "mandatory": true,
+            "placeholder": "1000.XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "description": "Client ID for your Endpoint Central Cloud account, can be generated from the ZOHO Developer Console. In the Developer console navigate to 'Self Service > Client Secret' to obtain the Client ID."
+        },
+        {
+            "label": "Client Secret",
+            "key": "client_secret",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "Client Secret for your Endpoint Central Cloud account, can be generated from the ZOHO Developer Console. In the Developer console navigate to 'Self Service > Client Secret' to obtain the Client Secret."
+        },
+        {
+            "label": "Auth Code",
+            "key": "auth_code",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "Auth Code for your Endpoint Central Cloud account. Can be generated from the ZOHO Developer Console. In the Developer console navigate to 'Self Service > Generate Code' to generate the Auth Code."
+        },
+        {
+            "label": "Fetch Additional Details",
+            "key": "fetch_additional_details",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "Patch Compliance",
+                    "value": "patch_compliance"
+                },
+                {
+                    "key": "Vulnerabilities",
+                    "value": "vulnerabilities"
+                },
+                {
+                    "key": "Misconfigurations",
+                    "value": "misconfigurations"
+                },
+                {
+                    "key": "Custom Fields",
+                    "value": "custom_fields"
+                },
+                {
+                    "key": "Firewall",
+                    "value": "firewall"
+                },
+                {
+                    "key": "Prohibited Software",
+                    "value": "prohibited_software"
+                },
+                {
+                    "key": "User Details (MDM)",
+                    "value": "user_details"
+                },
+                {
+                    "key": "EDR",
+                    "value": "edr"
+                }
+            ],
+            "default": [],
+            "mandatory": false,
+            "description": "Select the additional categories of data to pull for each device. A selected category decides whether its fields appear on the Devices entity. Additional API calls will be made for each selected category. Leave empty to pull default fields only."
+        },
+        {
+            "label": "Pull Only Live Computers",
+            "key": "live_only",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "default": "No",
+            "mandatory": false,
+            "description": "Select 'Yes' to pull only the computers Endpoint Central currently reports as live. Select 'No' to pull every managed computer, including the ones that are down."
+        },
+        {
+            "label": "Configure Pagination Limits",
+            "key": "configure_pagination_limits",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "default": "No",
+            "mandatory": false,
+            "description": "Select 'Yes' to override the default page sizes used for every paginated bulk-pull API call. Select 'No' to use the built-in defaults."
+        },
+        {
+            "label": "Device Pull Page Size",
+            "key": "device_pull_page_size",
+            "type": "number",
+            "default": 1000,
+            "mandatory": false,
+            "description": "Rows per page when pulling the core device list ('Agent > Scope of Management > Computers'). Always pulled; not one of the 'Fetch Additional Details' categories. Valid range: 1 to 1000.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "EDR Device Pull Page Size",
+            "key": "edr_pull_page_size",
+            "type": "number",
+            "default": 1000,
+            "mandatory": false,
+            "description": "Rows per page when pulling device details for the 'EDR' option under 'Fetch Additional Details'. Valid range: 1 to 1000.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "MDM Data Pull Page Size",
+            "key": "mdm_pull_page_size",
+            "type": "number",
+            "default": 1000,
+            "mandatory": false,
+            "description": "Rows per page when pulling MDM devices and MDM groups for the 'User Details (MDM)' option under 'Fetch Additional Details'. Valid range: 1 to 1000.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Vulnerability Pull Page Size",
+            "key": "vulnerability_pull_page_size",
+            "type": "number",
+            "default": 500,
+            "mandatory": false,
+            "description": "Rows per page when pulling device vulnerabilities for the 'Vulnerabilities' option under 'Fetch Additional Details'. Valid range: 1 to 500.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Misconfiguration Pull Page Size",
+            "key": "misconfiguration_pull_page_size",
+            "type": "number",
+            "default": 500,
+            "mandatory": false,
+            "description": "Rows per page when pulling device misconfigurations and the misconfiguration catalog for the 'Misconfigurations' option under 'Fetch Additional Details'. Valid range: 1 to 500.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Patch Compliance Pull Page Size",
+            "key": "patch_compliance_pull_page_size",
+            "type": "number",
+            "default": 1000,
+            "mandatory": false,
+            "description": "Rows per page when pulling the patch compliance report for the 'Patch Compliance' option under 'Fetch Additional Details'. Valid range: 1 to 1000.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Prohibited Software Pull Page Size",
+            "key": "prohibited_software_pull_page_size",
+            "type": "number",
+            "default": 1000,
+            "mandatory": false,
+            "description": "Rows per page when pulling the prohibited software catalog and the devices running each prohibited application, for the 'Prohibited Software' option under 'Fetch Additional Details'. Valid range: 1 to 1000.",
+            "condition": {
+                "key": "configure_pagination_limits",
+                "values": [
+                    "Yes"
+                ]
+            }
+        }
+    ]
+}

@@ -35,16 +35,67 @@ CTE Web Page IOC Scraper Plugin helper module.
 import traceback
 import time
 from typing import Dict, Union
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
 from netskope.common.utils import add_user_agent
 
-from .externalwebsite_constants import (
+from .constants import (
     DEFAULT_WAIT_TIME,
+    ENABLE_TAGGING_YES,
+    MASKED_VALUE,
     MAX_API_CALLS,
     MODULE_NAME,
+    PARSING_METHOD_IOC_RECORDS,
     PLATFORM_NAME,
+    SENSITIVE_QUERY_PARAMS,
+    SOURCE_TYPE_PUBLIC,
+    USE_PROXY_RESOLUTION,
+    USE_PROXY_YES,
 )
+
+PRIVATE_SOURCE_REDIRECT_RESOLUTION = (
+    "Ensure that the URL points directly to the raw file. For Gitea, use "
+    "http(s)://<host>/<owner>/<repository>/raw/branch/<branch>/<file path>. "
+    "For GitHub, use https://api.github.com/repos/<owner>/<repository>/"
+    "contents/<file path>?ref=<branch>. If the server redirects HTTP to "
+    "HTTPS, use the HTTPS URL."
+)
+
+
+def mask_url(url) -> str:
+    """Mask credential query parameter values in a URL for logging.
+
+    Args:
+        url (str): URL to mask.
+
+    Returns:
+        str: URL with sensitive query parameter values masked.
+    """
+    if not isinstance(url, str) or "?" not in url:
+        return url
+    try:
+        parsed = urlparse(url)
+        query_params = parse_qsl(parsed.query, keep_blank_values=True)
+        if not any(
+            key.lower() in SENSITIVE_QUERY_PARAMS for key, _ in query_params
+        ):
+            return url
+        masked_query = urlencode(
+            [
+                (
+                    key,
+                    MASKED_VALUE
+                    if key.lower() in SENSITIVE_QUERY_PARAMS
+                    else value,
+                )
+                for key, value in query_params
+            ],
+            safe="*",
+        )
+        return urlunparse(parsed._replace(query=masked_query))
+    except Exception:
+        return url.split("?", 1)[0]
 
 
 class WebPageIOCScraperPluginException(Exception):
@@ -111,6 +162,9 @@ class WebPageIOCScraperPluginHelper(object):
         json=None,
         is_handle_error_required=True,
         is_validation=False,
+        allow_redirects=True,
+        timeout=None,
+        is_private_source=False,
     ):
         """API Helper to perform API request on ThirdParty platform \
         and captures all the possible errors for requests.
@@ -128,6 +182,13 @@ class WebPageIOCScraperPluginHelper(object):
             should handle the status codes. Defaults to True.
             is_validation (bool, optional): Does this request coming from
             validate method?. Defaults to False.
+            allow_redirects (bool, optional): Whether to follow redirects.
+            Defaults to True (requests default).
+            timeout (optional): Request timeout in seconds. Defaults to None
+            (requests default, no timeout).
+            is_private_source (bool, optional): Whether the request targets
+            a private repository source. Used for error messages and
+            redirect handling. Defaults to False.
 
 
         Returns:
@@ -135,11 +196,13 @@ class WebPageIOCScraperPluginHelper(object):
             is_handle_error_required is True otherwise returns Response object.
         """
         try:
-            headers = self._add_user_agent(headers)
+            # Copy so the caller's headers (which may hold the Authorization
+            # header) are never mutated by the User-Agent update.
+            headers = self._add_user_agent(dict(headers or {}))
 
             debug_log_msg = (
                 f"{self.log_prefix}: API Request for {logger_msg}."
-                f" Endpoint: {method} {url}"
+                f" Endpoint: {method} {mask_url(url)}"
             )
             if params:
                 debug_log_msg += f", params: {params}."
@@ -156,6 +219,8 @@ class WebPageIOCScraperPluginHelper(object):
                     proxies=proxies,
                     json=json,
                     files=files,
+                    allow_redirects=allow_redirects,
+                    timeout=timeout,
                 )
                 status_code = response.status_code
                 self.logger.debug(
@@ -247,7 +312,12 @@ class WebPageIOCScraperPluginHelper(object):
 
                 else:
                     return (
-                        self.handle_error(response, logger_msg, is_validation)
+                        self.handle_error(
+                            response,
+                            logger_msg,
+                            is_validation,
+                            is_private_source=is_private_source,
+                        )
                         if is_handle_error_required
                         else response
                     )
@@ -269,6 +339,7 @@ class WebPageIOCScraperPluginHelper(object):
                 resolution=(
                     "Ensure that the proxy configuration provided is "
                     "correct and the proxy server is reachable."
+                    + USE_PROXY_RESOLUTION
                 ),
             )
             raise WebPageIOCScraperPluginException(err_msg)
@@ -284,13 +355,28 @@ class WebPageIOCScraperPluginHelper(object):
                     f"platform. Proxy server or {PLATFORM_NAME}"
                     " server is not reachable."
                 )
+            if is_private_source:
+                err_msg = (
+                    "Unable to establish connection with the repository "
+                    "server"
+                    + ("" if is_validation else f" while {logger_msg}")
+                    + ". Proxy server or repository server is not reachable."
+                )
+            resolution = (
+                "Ensure that the URL is reachable and the "
+                "proxy server configuration is correct."
+                + USE_PROXY_RESOLUTION
+            )
+            if is_private_source:
+                resolution += (
+                    " If the server uses a self-signed or internal CA"
+                    " certificate, verify the SSL Validation setting of"
+                    " this configuration."
+                )
             self.logger.error(
                 message=f"{self.log_prefix}: {err_msg} Error: {error}",
                 details=traceback.format_exc(),
-                resolution=(
-                    "Ensure that the Website URL is reachable and the "
-                    "proxy server configuration is correct."
-                ),
+                resolution=resolution,
             )
             raise WebPageIOCScraperPluginException(err_msg)
         except requests.exceptions.ReadTimeout as error:
@@ -298,7 +384,7 @@ class WebPageIOCScraperPluginHelper(object):
             if is_validation:
                 err_msg = (
                     "Read timeout error occurred. Verify the "
-                    "Website URL provided in the configuration parameters."
+                    "URL provided in the configuration parameters."
                 )
             self.logger.error(
                 message=f"{self.log_prefix}: {err_msg} Error: {error}",
@@ -355,7 +441,13 @@ class WebPageIOCScraperPluginHelper(object):
 
     @staticmethod
     def get_config_params(configurations: dict, params_to_get: list = None):
-        """Return sanitized configuration parameters from a config dict."""
+        """Return sanitized configuration parameters from a config dict.
+
+        Configurations saved before "source_type" existed resolve to the
+        Public source type. Parameters that do not apply to the selected
+        source type may still be present (the CE UI keeps values of hidden
+        fields), so callers must decide relevance based on "source_type".
+        """
         configurations = configurations or {}
 
         threat_types = configurations.get("type", [])
@@ -377,12 +469,64 @@ class WebPageIOCScraperPluginHelper(object):
         url = configurations.get("url", "")
         url = url.strip().strip("/") if isinstance(url, str) else ""
 
-        ordered_keys = ["url", "threat_types", "extract_domains", "file_type"]
+        source_type = configurations.get("source_type")
+        if isinstance(source_type, str):
+            source_type = source_type.strip() or SOURCE_TYPE_PUBLIC
+        elif source_type is None:
+            source_type = SOURCE_TYPE_PUBLIC
+
+        # Password field: used exactly as entered, never stripped.
+        access_token = configurations.get("access_token", "")
+        if not isinstance(access_token, str):
+            access_token = ""
+
+        gitea_parsing_method = configurations.get("gitea_parsing_method")
+        if isinstance(gitea_parsing_method, str):
+            gitea_parsing_method = (
+                gitea_parsing_method.strip() or PARSING_METHOD_IOC_RECORDS
+            )
+        elif gitea_parsing_method is None:
+            gitea_parsing_method = PARSING_METHOD_IOC_RECORDS
+
+        # Configurations saved before "Use CE Proxy" existed keep using the
+        # CE proxy.
+        use_proxy = configurations.get("use_proxy")
+        if isinstance(use_proxy, str):
+            use_proxy = use_proxy.strip().lower() or USE_PROXY_YES
+        elif use_proxy is None:
+            use_proxy = USE_PROXY_YES
+
+        # Configurations saved before "Enable Tagging" existed keep applying
+        # the "tags" field of IOC records.
+        enable_tagging = configurations.get("enable_tagging")
+        if isinstance(enable_tagging, str):
+            enable_tagging = (
+                enable_tagging.strip().lower() or ENABLE_TAGGING_YES
+            )
+        elif enable_tagging is None:
+            enable_tagging = ENABLE_TAGGING_YES
+
+        ordered_keys = [
+            "url",
+            "threat_types",
+            "extract_domains",
+            "file_type",
+            "source_type",
+            "access_token",
+            "gitea_parsing_method",
+            "use_proxy",
+            "enable_tagging",
+        ]
         sanitized_params = {
             "url": url,
             "threat_types": threat_types,
             "extract_domains": extract_domains,
             "file_type": file_type,
+            "source_type": source_type,
+            "access_token": access_token,
+            "gitea_parsing_method": gitea_parsing_method,
+            "use_proxy": use_proxy,
+            "enable_tagging": enable_tagging,
         }
 
         if not params_to_get:
@@ -396,6 +540,7 @@ class WebPageIOCScraperPluginHelper(object):
         resp: requests.models.Response,
         logger_msg: str,
         is_validation: bool = False,
+        is_private_source: bool = False,
     ):
         """Handle the different HTTP response code.
 
@@ -404,6 +549,9 @@ class WebPageIOCScraperPluginHelper(object):
             returned from API call.
             logger_msg: logger message.
             is_validation : API call from validation method or not
+            is_private_source (bool): Whether the request targets a private
+            repository source. Redirects are not followed for private
+            sources, so a 3xx response is reported as an error.
         Returns:
             dict: Returns the dictionary of response JSON
             when the response code is 200.
@@ -412,47 +560,98 @@ class WebPageIOCScraperPluginHelper(object):
         """
         status_code = resp.status_code
         validation_msg = "Validation error occurred, "
+        config_hint = (
+            "URL and Access Token" if is_private_source else "URL"
+        )
         error_dict = {
             400: "Received exit code 400, HTTP client error",
+            401: "Received exit code 401, Unauthorized",
             403: "Received exit code 403, Forbidden",
             404: "Received exit code 404, Resource not found",
+            407: "Received exit code 407, Proxy Authentication Required",
             429: "Received exit code 429, API rate limit exceeded",
         }
         resolution_dict = {
             400: (
-                "Ensure that the Website URL provided in the "
+                "Ensure that the URL provided in the "
                 "configuration parameters is valid."
             ),
+            401: (
+                "Ensure that the URL is accessible and "
+                "does not require authentication."
+            ),
             403: (
-                "Ensure that the Website URL is accessible and "
+                "Ensure that the URL is accessible and "
                 "does not require authentication."
             ),
             404: (
-                "Ensure that the Website URL provided in the "
+                "Ensure that the URL provided in the "
                 "configuration parameters is valid and accessible."
+            ),
+            # 407 comes from the CE proxy, not from the configured server.
+            407: (
+                "Ensure that the proxy credentials in Settings > General > "
+                "Proxy are correct and that the proxy allows requests to "
+                "the configured URL." + USE_PROXY_RESOLUTION
             ),
             429: (
                 "Ensure that the configured URL does not have strict "
                 "rate limits or reduce the polling frequency."
             ),
         }
+        if is_private_source:
+            resolution_dict.update(
+                {
+                    401: (
+                        "Ensure that the Access Token is valid, has not "
+                        "expired or been revoked, and was entered without "
+                        "extra characters."
+                    ),
+                    403: (
+                        "Ensure that the Access Token has read access to the "
+                        "repository (Gitea: 'read:repository' scope; GitHub: "
+                        "'Contents' read-only permission or 'repo' scope). "
+                        "For GitHub organizations that enforce SAML SSO, "
+                        "authorize the token for the organization. GitHub "
+                        "also returns 403 when the API rate limit is "
+                        "exceeded."
+                    ),
+                    404: (
+                        "Ensure that the URL points to an existing raw file "
+                        "(owner, repository, branch and file path) and that "
+                        "the Access Token has read access to the repository. "
+                        "GitHub and Gitea return 404 when the token cannot "
+                        "access a private repository."
+                    ),
+                }
+            )
         if is_validation:
             error_dict = {
                 400: (
                     "Received exit code 400, Bad Request, Verify the "
-                    "Website URL provided in the configuration parameters."
+                    f"{config_hint} provided in the configuration parameters."
+                ),
+                401: (
+                    "Received exit code 401, Unauthorized, Verify the "
+                    f"{config_hint} provided in the configuration parameters."
                 ),
                 403: (
                     "Received exit code 403, Forbidden, Verify the"
-                    " Website URL provided in the configuration parameters."
+                    f" {config_hint} provided in the configuration parameters."
                 ),
                 404: (
                     "Received exit code 404, Resource not found, Verify "
-                    "Website URL provided in the configuration parameters."
+                    f"{config_hint} provided in the configuration parameters."
+                ),
+                407: (
+                    "Received exit code 407, Proxy Authentication Required. "
+                    "The proxy configured in CE rejected the request. Verify "
+                    "the proxy settings or the Use CE Proxy configuration "
+                    "parameter."
                 ),
                 429: (
                     "Received exit code 429, API rate limit exceeded. "
-                    "Verify the Website URL provided in the "
+                    f"Verify the {config_hint} provided in the "
                     "configuration parameters."
                 ),
             }
@@ -461,6 +660,29 @@ class WebPageIOCScraperPluginHelper(object):
             return resp.text
         elif status_code == 204:
             return {}
+        elif is_private_source and 300 <= status_code < 400:
+            location = mask_url(resp.headers.get("Location", "")) or "unknown"
+            if is_validation:
+                err_msg = (
+                    f"Received exit code {status_code}, the URL redirects to"
+                    f" '{location}'. Redirects are not followed for private "
+                    "repository sources. Verify the URL provided in the "
+                    "configuration parameters."
+                )
+                log_err_msg = validation_msg + err_msg
+            else:
+                err_msg = (
+                    f"Received exit code {status_code}, redirect to "
+                    f"'{location}' is not followed for private repository "
+                    f"sources while {logger_msg}."
+                )
+                log_err_msg = err_msg
+            self.logger.error(
+                message=f"{self.log_prefix}: {log_err_msg}",
+                details=f"Redirect location: {location}",
+                resolution=PRIVATE_SOURCE_REDIRECT_RESOLUTION,
+            )
+            raise WebPageIOCScraperPluginException(err_msg)
         elif status_code in error_dict:
             err_msg = error_dict[status_code]
             resolution_msg = resolution_dict.get(status_code)

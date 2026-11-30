@@ -1,3 +1,14 @@
+# 2.1.0 (Required minimum CE version for this is 7.0.0)
+## Added
+- Added support for IPv4 CIDR and IPv6 CIDR IOCs.
+- Added the 'Source Type' configuration parameter to pull IOC(s) from a file in a private GitHub or Gitea repository using an Access Token.
+- Added the 'Gitea Parsing Method' configuration parameter. 'IOC Records (JSON)' reads a JSON array of IOC records (value, type, severity, comment, reputation, tags, firstSeen, lastSeen, expiresAt and extendedInformation). 'Pattern Extraction' uses the existing extraction logic.
+- Added the 'Enable Tagging' configuration parameter for Gitea sources. Select 'No' to ignore the 'tags' field of IOC records, so no tags are applied or created in CE. Defaults to 'Yes'.
+- Added the 'Use CE Proxy' configuration parameter. Select 'No' to connect directly, without the proxy configured in CE, for example to reach an internal Gitea server. Defaults to 'Yes'.
+## Changed
+- Redirects are not followed and a request timeout is applied for private repository sources.
+- Renamed the 'Website URL' configuration parameter to 'URL'.
+
 # 2.0.0
 ## Added
 - Added support for File Type (JSON, XML, HTML, Plain Text).

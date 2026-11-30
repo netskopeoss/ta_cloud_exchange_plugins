@@ -31,6 +31,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 CTO Jira plugin.
 """
+import hashlib
 import json
 import re
 import traceback
@@ -55,7 +56,15 @@ from netskope.integrations.itsm.models import (
 )
 
 from .utils.constants import (
+    AUTH_METHOD_SERVICE_ACCOUNT_API_TOKEN,
+    AUTH_METHOD_SERVICE_ACCOUNT_OAUTH2,
+    AUTH_METHOD_USER_API_TOKEN,
+    CRED_API_TOKEN,
+    CRED_OAUTH2,
+    IDENTITY_SERVICE_ACCOUNT,
+    IDENTITY_USER,
     LIMIT,
+    OAUTH_API_BASE,
     PLATFORM_NAME,
     PLUGIN_VERSION,
     MODULE_NAME,
@@ -117,6 +126,312 @@ class JiraPlugin(PluginBase):
             )
         return (PLATFORM_NAME, PLUGIN_VERSION)
 
+    def _get_storage(self) -> Dict:
+        """Get the plugin storage object.
+
+        Note: core persists plugin.storage back to the configuration
+        document after both the create and update flows, including
+        validation, not only from the ITSM plugin base methods
+        (pull_alerts, create_task, update_task, sync_states,
+        sync_incidents, get_queues, process_webhooks). A mutation made
+        here during validation is therefore not purely in-memory.
+
+        Returns:
+            Dict: Plugin storage dictionary.
+        """
+        return self.storage if self.storage is not None else {}
+
+    def _create_configuration_hash(self, configuration: Dict) -> str:
+        """Create a SHA-256 digest of the authentication parameters.
+
+        The digest is stored under its own key alongside each of the cached
+        Cloud ID and access token, so each cache is invalidated
+        independently. Any change to the authentication parameters, the
+        instance URL included, changes the digest and invalidates both
+        caches, so a changed base URL can never be served from a stale
+        Cloud ID, and changed Client ID/Secret can never be served from a
+        stale access token.
+
+        Args:
+            configuration (Dict): Configuration dictionary.
+
+        Returns:
+            str: SHA-256 hexdigest of the authentication parameters.
+        """
+        auth_params = configuration.get("auth", {})
+        config = {
+            key: auth_params.get(key, "")
+            for key in (
+                "url",
+                "auth_method",
+                "email",
+                "api_token",
+                "service_account_email",
+                "service_account_api_token",
+                "client_id",
+                "client_secret",
+            )
+        }
+        return hashlib.sha256(
+            json.dumps(config, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    def _resolve_auth_method(self, configuration: Dict) -> Tuple:
+        """Resolve the configured authentication method.
+
+        The manifest exposes a single auth_method choice instead of
+        auth_identity_type gating credential_type, so a method switch can
+        never leave a hidden field's stale value gating another field's
+        visibility. A configuration saved before v2.4.0 has no auth_method
+        key and therefore resolves to the user identity using the same
+        "email"/"api_token" keys as v2.3.0, preserving the existing
+        behaviour on upgrade.
+
+        Args:
+            configuration (Dict): Configuration dictionary.
+
+        Returns:
+            Tuple: Tuple of identity type and credential type. The credential
+            type is None for the user identity.
+        """
+        auth_params = (configuration or {}).get("auth", {})
+        auth_method = (
+            auth_params.get("auth_method") or AUTH_METHOD_USER_API_TOKEN
+        )
+        if auth_method == AUTH_METHOD_SERVICE_ACCOUNT_OAUTH2:
+            return IDENTITY_SERVICE_ACCOUNT, CRED_OAUTH2
+        if auth_method == AUTH_METHOD_SERVICE_ACCOUNT_API_TOKEN:
+            return IDENTITY_SERVICE_ACCOUNT, CRED_API_TOKEN
+        return IDENTITY_USER, None
+
+    def _get_cloud_id(
+        self, configuration: Dict = None, is_validation: bool = False
+    ) -> str:
+        """Get the Cloud ID of the configured Jira Cloud instance.
+
+        During validation the Cloud ID is always derived afresh so a changed
+        instance URL is picked up immediately. Everywhere else the cached
+        value is reused, and re-derived only when it is absent or when the
+        authentication parameters have changed.
+
+        Args:
+            configuration (Dict): Configuration dictionary. Defaults to the
+            plugin configuration.
+            is_validation (bool): Is this a validation call? Defaults to
+            False.
+
+        Returns:
+            str: Cloud ID of the Jira Cloud instance.
+        """
+        configuration = configuration or self.configuration
+        auth_params = configuration.get("auth", {})
+        url = auth_params.get("url", "").strip().strip("/")
+        storage = self._get_storage()
+        current_hash = self._create_configuration_hash(configuration)
+
+        if not is_validation:
+            cloud_id = storage.get("cloud_id")
+            if cloud_id and storage.get("cloud_id_hash") == current_hash:
+                return cloud_id
+
+        cloud_id = self.jira_helper.get_cloud_id(
+            url=url,
+            verify=self.ssl_validation,
+            proxies=self.proxy,
+            is_validation=is_validation,
+        )
+        storage["cloud_id"] = cloud_id
+        storage["cloud_id_hash"] = current_hash
+        return cloud_id
+
+    def _get_oauth_headers(
+        self,
+        configuration: Dict = None,
+        force: bool = False,
+        is_validation: bool = False,
+    ) -> Dict:
+        """Get the Authorization header for the OAuth 2.0 credential.
+
+        The access token is cached in the plugin storage without any expiry
+        tracking. It is re-minted when it is absent, when the authentication
+        parameters have changed, when force is True (how the 401 handler in
+        the API helper recovers from an expired or revoked token), or when
+        is_validation is True, so a connectivity check actually exercises
+        the Client ID and Client Secret that were entered instead of a
+        token minted under a previous credential.
+
+        Args:
+            configuration (Dict): Configuration dictionary. Defaults to the
+            plugin configuration.
+            force (bool): Mint a new access token even when one is cached.
+            Defaults to False.
+            is_validation (bool): Is this a validation call? Defaults to
+            False.
+
+        Returns:
+            Dict: Headers containing the Bearer token.
+        """
+        configuration = configuration or self.configuration
+        auth_params = configuration.get("auth", {})
+        storage = self._get_storage()
+        current_hash = self._create_configuration_hash(configuration)
+
+        if not (force or is_validation):
+            access_token = storage.get("access_token")
+            if access_token and storage.get("token_hash") == current_hash:
+                return self.jira_helper.bearer_auth(access_token)
+
+        access_token = self.jira_helper.get_oauth_token(
+            client_id=auth_params.get("client_id", "").strip(),
+            client_secret=auth_params.get("client_secret", ""),
+            verify=self.ssl_validation,
+            proxies=self.proxy,
+            is_validation=is_validation,
+        )
+        storage["access_token"] = access_token
+        storage["token_hash"] = current_hash
+        return self.jira_helper.bearer_auth(access_token)
+
+    def _auth_context(
+        self, configuration: Dict = None, is_validation: bool = False
+    ) -> Tuple:
+        """Resolve the base URL and Authorization header to use.
+
+        The base URL and the Authorization header vary independently across
+        the three supported authentication methods:
+
+          * user API token: Basic header against the site domain.
+          * service account API token: Basic header against the
+            api.atlassian.com gateway, since it is a scoped token.
+          * service account OAuth 2.0: Bearer header against the gateway.
+
+        Args:
+            configuration (Dict): Configuration dictionary. Defaults to the
+            plugin configuration.
+            is_validation (bool): Is this a validation call? Defaults to
+            False.
+
+        Returns:
+            Tuple: Tuple of base URL and headers.
+        """
+        configuration = configuration or self.configuration
+        auth_params = configuration.get("auth", {})
+        url = auth_params.get("url", "").strip().strip("/")
+        identity, credential_type = self._resolve_auth_method(configuration)
+
+        if identity == IDENTITY_USER:
+            return url, self.jira_helper.basic_auth(
+                email=auth_params.get("email", "").strip(),
+                api_token=auth_params.get("api_token", ""),
+            )
+
+        base_url = OAUTH_API_BASE.format(
+            cloud_id=self._get_cloud_id(
+                configuration=configuration, is_validation=is_validation
+            )
+        )
+        if credential_type == CRED_OAUTH2:
+            return base_url, self._get_oauth_headers(
+                configuration=configuration, is_validation=is_validation
+            )
+        return base_url, self.jira_helper.basic_auth(
+            email=auth_params.get("service_account_email", "").strip(),
+            api_token=auth_params.get("service_account_api_token", ""),
+        )
+
+    def _oauth_retry_kwargs(
+        self, configuration: Dict = None, is_validation: bool = False
+    ) -> Dict:
+        """Get the api_helper kwargs enabling the 401 token regeneration.
+
+        Only the OAuth 2.0 method has an access token to regenerate. For the
+        two API token methods a 401 is a genuine credential error, so the
+        regeneration path stays disabled and the error surfaces as is.
+
+        Args:
+            configuration (Dict): Configuration dictionary. Defaults to the
+            plugin configuration.
+            is_validation (bool): Is this a validation call? Defaults to
+            False. Passed on to the refresher so that a failed re-mint
+            reports a validation error rather than a runtime one.
+
+        Returns:
+            Dict: Keyword arguments for the API helper.
+        """
+        configuration = configuration or self.configuration or {}
+        _, credential_type = self._resolve_auth_method(configuration)
+        if credential_type != CRED_OAUTH2:
+            return {}
+        return {
+            "regenerate_auth_token": True,
+            "auth_refresher": lambda: self._get_oauth_headers(
+                configuration=configuration,
+                force=True,
+                is_validation=is_validation,
+            ),
+        }
+
+    def _api_call(self, configuration: Dict = None, **kwargs):
+        """Perform an API call with OAuth token regeneration enabled.
+
+        Thin wrapper over the helper's API call that adds the 401
+        regeneration arguments for the OAuth 2.0 method only. For the two API
+        token methods it forwards the call unchanged.
+
+        Args:
+            configuration (Dict): Configuration dictionary to resolve the
+            authentication method from. Defaults to the plugin
+            configuration. It must be supplied on the validation path, where
+            the plugin is instantiated without a configuration and the
+            configuration under validation is only available to the caller.
+            **kwargs: Keyword arguments forwarded to the API helper.
+
+        Returns:
+            Response|Response JSON: Whatever the API helper returns.
+        """
+        _, credential_type = self._resolve_auth_method(
+            configuration or self.configuration or {}
+        )
+        return self.jira_helper.api_helper(
+            **kwargs,
+            is_oauth=credential_type == CRED_OAUTH2,
+            **self._oauth_retry_kwargs(
+                configuration, kwargs.get("is_validation", False)
+            ),
+        )
+
+    def _handle_error(
+        self,
+        resp,
+        logger_msg: str,
+        is_validation: bool = False,
+    ):
+        """Delegate to the helper's handle_error with the active credential.
+
+        Thin wrapper that resolves whether the OAuth 2.0 method is active,
+        so the 401/403 resolution message names Client ID and Client Secret
+        instead of Email Address and API Token.
+
+        Args:
+            resp: Response object returned from the API call.
+            logger_msg (str): Logger message.
+            is_validation (bool): Is this a validation call? Defaults to
+            False.
+
+        Returns:
+            dict: Returns the dictionary of response JSON
+            when the response code is 200.
+        """
+        _, credential_type = self._resolve_auth_method(
+            self.configuration or {}
+        )
+        return self.jira_helper.handle_error(
+            resp=resp,
+            logger_msg=logger_msg,
+            is_validation=is_validation,
+            is_oauth=credential_type == CRED_OAUTH2,
+        )
+
     def _get_issue(self, issue_id):
         """Fetch the issue details with given ID from Jira.
 
@@ -126,14 +441,9 @@ class JiraPlugin(PluginBase):
         Returns:
             dict: Dictionary containing issue details.
         """
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('GET_ISSUE').format(
             issue_id=issue_id
-        )
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
         )
         log_msg = (
             f"details of the ticket with ID '{issue_id}' from {PLATFORM_NAME}"
@@ -142,7 +452,7 @@ class JiraPlugin(PluginBase):
             f"{self.log_prefix}: Fetching {log_msg}."
         )
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="GET",
                 headers=headers,
@@ -185,12 +495,23 @@ class JiraPlugin(PluginBase):
             ],
         }
 
-    def _get_project_issues(self, log_msg: str, configuration: dict):
+    def _get_project_issues(
+        self,
+        log_msg: str,
+        configuration: dict,
+        is_validation: bool = False,
+    ):
         """Get issues of all projects from Jira.
 
         Args:
             log_msg (str): Log message.
             configuration (dict): Configuration parameters dictionary.
+            is_validation (bool): Is this a validation call? Defaults to
+            False. Forwarded to `_auth_context` so the Cloud ID lookup and
+            OAuth 2.0 token minting it triggers for a service account use
+            the validation error wording and skip the runtime retry-on-
+            429/5xx loop, which would otherwise block the params-step
+            validation request for minutes.
 
         Returns:
             list: List of projects with issues.
@@ -198,13 +519,10 @@ class JiraPlugin(PluginBase):
         start_at, is_last = 0, False
         projects = []
 
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            configuration
+        url, headers = self._auth_context(
+            configuration, is_validation=is_validation
         )
         endpoint = url + JIRA_ENDPOINTS.get('GET_PROJECTS')
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
 
         while not is_last:
             try:
@@ -213,7 +531,8 @@ class JiraPlugin(PluginBase):
                     "maxResults": LIMIT,
                     "expand": "issueTypes"
                 }
-                response = self.jira_helper.api_helper(
+                response = self._api_call(
+                    configuration=configuration,
                     url=endpoint,
                     method="GET",
                     headers=headers,
@@ -361,18 +680,13 @@ class JiraPlugin(PluginBase):
         """
         logger_message = f"Jira ticket '{task_id}'"
 
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('SET_ISSUE_STATUS').format(
             task_id=task_id
         )
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
 
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="GET",
                 headers=headers,
@@ -400,7 +714,7 @@ class JiraPlugin(PluginBase):
                             "id": transition.get("id", "")
                         }
                     }
-                    response = self.jira_helper.api_helper(
+                    response = self._api_call(
                         url=endpoint,
                         method="POST",
                         headers=headers,
@@ -420,7 +734,7 @@ class JiraPlugin(PluginBase):
                         )
                         return
                     else:
-                        self.jira_helper.handle_error(
+                        self._handle_error(
                             resp=response,
                             logger_msg=(
                                 f"setting status for {logger_message}."
@@ -479,7 +793,7 @@ class JiraPlugin(PluginBase):
 
         while True:
             try:
-                response = self.jira_helper.api_helper(
+                response = self._api_call(
                     url=endpoint,
                     method="GET",
                     params=params,
@@ -512,7 +826,7 @@ class JiraPlugin(PluginBase):
                     )
                     raise JiraITSMPluginException(err_msg)
                 else:
-                    self.jira_helper.handle_error(
+                    self._handle_error(
                         resp=response,
                         logger_msg=f"fetching {logger_message}",
                     )
@@ -550,18 +864,13 @@ class JiraPlugin(PluginBase):
         self.logger.debug(
             f"{self.log_prefix}: Fetching {logger_message}."
         )
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('GET_EDIT_ISSUE_FIELDS').format(
             issue_id=issue_id
         )
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
 
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="GET",
                 headers=headers,
@@ -583,7 +892,7 @@ class JiraPlugin(PluginBase):
             elif response.status_code == 404:
                 return []
             else:
-                self.jira_helper.handle_error(
+                self._handle_error(
                     resp=response,
                     logger_msg=f"fetching {logger_message}",
                 )
@@ -657,12 +966,13 @@ class JiraPlugin(PluginBase):
         if "status" in mappings:
             jira_status = mappings.get("status", "")
 
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('CREATE_ISSUE')
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
+        instance_url = (
+            self.configuration.get("auth", {})
+            .get("url", "")
+            .strip()
+            .strip("/")
         )
 
         if "assignee" in mappings:
@@ -701,7 +1011,7 @@ class JiraPlugin(PluginBase):
         })
 
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="POST",
                 json=body,
@@ -728,7 +1038,7 @@ class JiraPlugin(PluginBase):
                     status=(
                         status if status else TaskStatus.OTHER
                     ),
-                    link=f"{url.strip('/').strip()}/browse/{issue_key}",
+                    link=f"{instance_url}/browse/{issue_key}",
                     dataItem=alert
                 )
                 if jira_comment:
@@ -775,7 +1085,7 @@ class JiraPlugin(PluginBase):
                     f"Error occurred while creating {logger_message}."
                 )
             else:
-                _ = self.jira_helper.handle_error(
+                _ = self._handle_error(
                     resp=response,
                     logger_msg=f"creating {logger_message}"
                 )
@@ -804,13 +1114,8 @@ class JiraPlugin(PluginBase):
             f"{self.log_prefix}: Syncing status for {len(tasks)} "
             f"ticket(s) with {PLATFORM_NAME}."
         )
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('SEARCH_JQL')
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
 
         task_ids = [task.id for task in tasks]
         task_statuses = {}
@@ -834,7 +1139,7 @@ class JiraPlugin(PluginBase):
                     "nextPageToken": next_page_token,
                 }
 
-                response = self.jira_helper.api_helper(
+                response = self._api_call(
                     url=endpoint,
                     method="POST",
                     json=body,
@@ -944,12 +1249,7 @@ class JiraPlugin(PluginBase):
                 f"New {event_type.lower()} with ID '{alert.id}' received "
                 f"at {str(alert.timestamp)}."
             )
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
+        url, headers = self._auth_context()
 
         if upsert_task:
             if "issuekey" in mappings:
@@ -1023,7 +1323,7 @@ class JiraPlugin(PluginBase):
         )
 
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="PUT",
                 json=body,
@@ -1076,7 +1376,7 @@ class JiraPlugin(PluginBase):
                 )
                 return task
             else:
-                self.jira_helper.handle_error(
+                self._handle_error(
                     response,
                     log_msg,
                     False
@@ -1093,16 +1393,18 @@ class JiraPlugin(PluginBase):
 
     def _validate_connectivity(
         self,
-        url: str,
-        email_address: str,
-        api_token: str,
+        configuration: Dict,
     ) -> ValidationResult:
         """Validate connectivity with Jira server.
 
+        The base URL and the Authorization header are resolved from the
+        configured authentication method. For both service account methods
+        the Cloud ID is derived afresh here, so a changed instance URL is
+        always picked up at validation time, and the OAuth 2.0 method mints
+        an access token as part of the check.
+
         Args:
-            url (str): Jira Cloud Instance URL.
-            email_address (str): Jira Cloud Instance Email.
-            api_token (str): Jira Cloud Instance API Token.
+            configuration (Dict): Configuration dictionary.
 
         Returns:
             ValidationResult: Validation Result.
@@ -1114,12 +1416,13 @@ class JiraPlugin(PluginBase):
             self.logger.debug(
                 f"{self.log_prefix}: Validating {logger_msg}."
             )
-            headers = self.jira_helper.basic_auth(
-                email=email_address, api_token=api_token
+            url, headers = self._auth_context(
+                configuration=configuration, is_validation=True
             )
 
             api_endpoint = url + JIRA_ENDPOINTS.get('VALIDATE_CONNECTIVITY')
-            self.jira_helper.api_helper(
+            self._api_call(
+                configuration=configuration,
                 url=api_endpoint,
                 method="GET",
                 headers=headers,
@@ -1176,6 +1479,10 @@ class JiraPlugin(PluginBase):
     def _validate_auth(self, configuration):
         """Validate plugin authentication parameters.
 
+        The identity type is resolved first and only the fields of the
+        selected branch are validated, so the two unused branches never block
+        a save. Connectivity is then checked using that method.
+
         Args:
             configuration (Dict): Configuration dictionary.
 
@@ -1207,46 +1514,61 @@ class JiraPlugin(PluginBase):
             )
             return ValidationResult(success=False, message=err_msg)
 
-        # Validate Email Address
-        email_address = auth_params.get("email", "").strip()
-        if not email_address:
-            err_msg = "Email Address is required Authentication parameter."
-            self.logger.error(
-                f"{self.log_prefix}: {validation_error} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-        elif not isinstance(email_address, str):
+        # Validate Authentication Method
+        raw_auth_method = auth_params.get("auth_method")
+        if raw_auth_method and raw_auth_method not in (
+            AUTH_METHOD_USER_API_TOKEN,
+            AUTH_METHOD_SERVICE_ACCOUNT_API_TOKEN,
+            AUTH_METHOD_SERVICE_ACCOUNT_OAUTH2,
+        ):
             err_msg = (
-                "Invalid Email Address provided in Authentication parameters."
+                "Invalid Authentication Method provided in "
+                "Authentication parameters."
             )
             self.logger.error(
                 f"{self.log_prefix}: {validation_error} {err_msg}"
             )
             return ValidationResult(success=False, message=err_msg)
 
-        # Validate API Token
-        api_token = auth_params.get("api_token")
-        if not api_token:
-            err_msg = "API Token is required Authentication parameter."
-            self.logger.error(
-                f"{self.log_prefix}: {validation_error} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-        elif not isinstance(api_token, str):
-            err_msg = (
-                "Invalid API Token provided in Authentication parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_error} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
+        identity, credential_type = self._resolve_auth_method(configuration)
 
-        # Validate connectivity with ServiceNow server.
-        return self._validate_connectivity(
-            url=url,
-            email_address=email_address,
-            api_token=api_token,
-        )
+        # Only the fields belonging to the selected authentication method are
+        # validated, mirroring the conditionally rendered Authentication step.
+        if identity == IDENTITY_USER:
+            required_fields = (
+                ("email", "Email Address"),
+                ("api_token", "API Token"),
+            )
+        elif credential_type == CRED_OAUTH2:
+            required_fields = (
+                ("client_id", "Client ID"),
+                ("client_secret", "Client Secret"),
+            )
+        else:
+            required_fields = (
+                ("service_account_email", "Service Account Email"),
+                ("service_account_api_token", "Service Account API Token"),
+            )
+
+        for key, label in required_fields:
+            value = auth_params.get(key)
+            if not value:
+                err_msg = f"{label} is required Authentication parameter."
+                self.logger.error(
+                    f"{self.log_prefix}: {validation_error} {err_msg}"
+                )
+                return ValidationResult(success=False, message=err_msg)
+            elif not isinstance(value, str):
+                err_msg = (
+                    f"Invalid {label} provided in Authentication parameters."
+                )
+                self.logger.error(
+                    f"{self.log_prefix}: {validation_error} {err_msg}"
+                )
+                return ValidationResult(success=False, message=err_msg)
+
+        # Validate connectivity with the Jira server.
+        return self._validate_connectivity(configuration)
 
     def _get_valid_issue_types(self, configuration):
         """Fetch valid issue types for all projects \
@@ -1263,7 +1585,8 @@ class JiraPlugin(PluginBase):
         )
         projects_issues = self._get_project_issues(
             log_msg=log_msg,
-            configuration=configuration
+            configuration=configuration,
+            is_validation=True,
         )
         valid_issue_types = [
             issue_type.get("name", "") for project in projects_issues
@@ -1358,19 +1681,14 @@ class JiraPlugin(PluginBase):
         Returns:
             List[MappingField]: List of mapping fields.
         """
-        url, email_address, api_token = self.jira_helper.get_auth_params(
-            self.configuration
-        )
+        url, headers = self._auth_context()
         endpoint = url + JIRA_ENDPOINTS.get('GET_AVAILABLE_FIELDS')
-        headers = self.jira_helper.basic_auth(
-            email=email_address, api_token=api_token
-        )
         log_msg = (
             f"fetching list of all the available fields "
             f"for tickets from {PLATFORM_NAME}"
         )
         try:
-            response = self.jira_helper.api_helper(
+            response = self._api_call(
                 url=endpoint,
                 method="GET",
                 headers=headers,
@@ -1505,19 +1823,6 @@ class JiraPlugin(PluginBase):
 
         return queues
 
-    def _get_storage(self) -> Dict:
-        """
-        Returns the storage dictionary.
-
-        If the storage is not initialized, it will be initialized to an
-        empty dictionary.
-
-        Returns:
-            Dict: The storage dictionary.
-        """
-        storage = self.storage if self.storage is not None else {}
-        return storage
-
     def _validate_email(self, email: str) -> bool:
         """Validate email.
 
@@ -1567,7 +1872,7 @@ class JiraPlugin(PluginBase):
 
             while next_page:
                 try:
-                    response = self.jira_helper.api_helper(
+                    response = self._api_call(
                         url=endpoint,
                         method="GET",
                         params=params,

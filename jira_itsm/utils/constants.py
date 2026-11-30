@@ -33,11 +33,38 @@ CTO Jira Plugin constants.
 """
 MODULE_NAME = "CTO"
 PLATFORM_NAME = "Jira"
-PLUGIN_VERSION = "2.3.0"
+PLUGIN_VERSION = "2.4.0"
 DEFAULT_WAIT_TIME = 60
 MAX_API_CALLS = 4
 LIMIT = 50
 USERS_PER_PAGE = 1000
+
+# Authentication method (manifest key: auth_method). A single, one-level
+# choice instead of auth_identity_type gating credential_type, so switching
+# methods can never leave a hidden field's stale value gating another
+# field's visibility.
+AUTH_METHOD_USER_API_TOKEN = "user_api_token"
+AUTH_METHOD_SERVICE_ACCOUNT_API_TOKEN = "service_account_api_token"
+AUTH_METHOD_SERVICE_ACCOUNT_OAUTH2 = "service_account_oauth2"
+
+# Internal identity/credential labels returned by _resolve_auth_method.
+# Not manifest keys; auth_method is resolved to one of these pairs.
+IDENTITY_USER = "user"
+IDENTITY_SERVICE_ACCOUNT = "service_account"
+CRED_API_TOKEN = "api_token"
+CRED_OAUTH2 = "oauth2"
+
+# Atlassian OAuth 2.0 (client credentials) token endpoint. Returns a Bearer
+# token; no refresh token is issued, so an expired token is re-minted by the
+# 401 force-mint-and-retry-once path (no time based expiry tracking).
+OAUTH_TOKEN_URL = "https://auth.atlassian.com/oauth/token"
+
+# Service account credentials (both scoped API token and OAuth 2.0) must call
+# Jira through this gateway instead of the site domain, hence the Cloud ID.
+OAUTH_API_BASE = "https://api.atlassian.com/ex/jira/{cloud_id}"
+
+# Unauthenticated endpoint on the site domain returning {"cloudId": "..."}.
+TENANT_INFO_ENDPOINT = "/_edge/tenant_info"
 JIRA_ENDPOINTS = {
    "GET_ISSUE": "/rest/api/3/issue/{issue_id}",
    "GET_PROJECTS": "/rest/api/3/project/search",

@@ -4,9 +4,9 @@
   "id": "jira_itsm",
   "pulling_supported": false,
   "receiving_supported": true,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "module": "CTO",
-  "minimum_version": "6.0.0",
+  "minimum_version": "6.1.0",
   "configuration": [
     {
       "label": "Authentication",
@@ -22,11 +22,37 @@
           "description": "Jira Cloud instance URL. e.g. https://<your-domain>.atlassian.net."
         },
         {
+          "label": "Authentication Method",
+          "key": "auth_method",
+          "type": "choice",
+          "choices": [
+            {
+              "key": "Email Address and API Token",
+              "value": "user_api_token"
+            },
+            {
+              "key": "Service Account - API Token",
+              "value": "service_account_api_token"
+            },
+            {
+              "key": "Service Account - OAuth 2.0",
+              "value": "service_account_oauth2"
+            }
+          ],
+          "default": "user_api_token",
+          "mandatory": false,
+          "description": "Authenticate as a Jira user with an Email Address and API Token, or as an Atlassian service account using a scoped API Token or an OAuth 2.0 client credential."
+        },
+        {
           "label": "Email Address",
           "key": "email",
           "type": "text",
           "default": "",
           "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["user_api_token"]
+          },
           "description": "Email address of the Jira user. User should have access to read Projects and Create/Update issues on Jira Cloud Platform."
         },
         {
@@ -35,7 +61,59 @@
           "type": "password",
           "default": "",
           "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["user_api_token"]
+          },
           "description": "API token of the Jira user. API token for user can be generated from Account > Manage account > Security > API Tokens > Create and manage API tokens."
+        },
+        {
+          "label": "Service Account Email",
+          "key": "service_account_email",
+          "type": "text",
+          "default": "",
+          "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["service_account_api_token"]
+          },
+          "description": "Email address of the Atlassian service account. e.g. <name>@serviceaccount.atlassian.com."
+        },
+        {
+          "label": "Service Account API Token",
+          "key": "service_account_api_token",
+          "type": "password",
+          "default": "",
+          "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["service_account_api_token"]
+          },
+          "description": "API token created for the Atlassian service account. It can be generated from Atlassian Administration > Directory > Service accounts."
+        },
+        {
+          "label": "Client ID",
+          "key": "client_id",
+          "type": "text",
+          "default": "",
+          "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["service_account_oauth2"]
+          },
+          "description": "Client ID of the service account's OAuth 2.0 credential. It can be generated from Atlassian Administration > Directory > Service accounts > Create credentials > OAuth 2.0."
+        },
+        {
+          "label": "Client Secret",
+          "key": "client_secret",
+          "type": "password",
+          "default": "",
+          "mandatory": true,
+          "condition": {
+            "key": "auth_method",
+            "values": ["service_account_oauth2"]
+          },
+          "description": "Client Secret of the service account's OAuth 2.0 credential. The client secret is shown only once at creation time."
         }
       ]
     },

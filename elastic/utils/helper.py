@@ -34,7 +34,7 @@ CLS Elastic plugin helper module.
 
 from jsonschema import validate
 
-from .elastic_exceptions import (
+from .exceptions import (
     MappingValidationError,
 )
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
@@ -177,20 +177,26 @@ def validate_extension_field(instance):
     validate_header_extension_subdict(instance)
 
 
-def get_elastic_mappings(mappings, data_type):
-    """Read mapping json and return the dict of mappings to be applied to raw_data.
+def validate_elastic_mappings(mappings, data_type):
+    """Validate the header and extension mappings of the given data type.
+
+    This is intentionally kept out of :func:`get_elastic_mappings` so that the
+    jsonschema work runs once, when the mapping file is saved, instead of once
+    per transformed batch.
 
     Args:
-        data_type (str): Data type (alert/event) for which the mappings are to be fetched
-        mappings: Attribute mapping json string
+        data_type (str): Data type (alerts/events) for which the mappings are
+            to be validated.
+        mappings: Attribute mapping json.
 
-    Returns:
-        mapping delimiter, cef_version, elastic_mappings
+    Raises:
+        MappingValidationError: For an invalid mapping json for the
+            given data_type.
     """
     data_type_specific_mapping = mappings["taxonomy"][data_type]
 
     if data_type == "json":
-        return mappings["ecs_version"], mappings["taxonomy"]
+        return
 
     # Validate the headers of each mapped subtype
     for subtype, subtype_map in data_type_specific_mapping.items():
@@ -215,16 +221,26 @@ def get_elastic_mappings(mappings, data_type):
             )
 
         # Validate each extension
-        for cef_field, ext_dict in subtype_extension.items():
+        for ecs_field, ext_dict in subtype_extension.items():
             try:
                 validate_extension_field(ext_dict)
             except JsonSchemaValidationError as err:
                 raise MappingValidationError(
                     "Error occurred while validating elastic extension "
-                    f'field "{cef_field}" for type "{subtype}". Error: {err}'
+                    f'field "{ecs_field}" for type "{subtype}". Error: {err}'
                 )
 
-    return mappings["ecs_version"], mappings["taxonomy"]
+
+def get_elastic_mappings(mappings):
+    """Read mapping json and return the mappings to be applied to raw_data.
+
+    Args:
+        mappings: Attribute mapping json.
+
+    Returns:
+        tuple: ecs_version and the taxonomy to transform the data with.
+    """
+    return mappings.get("ecs_version", ""), mappings.get("taxonomy", {})
 
 
 def extract_subtypes(mappings, data_type):

@@ -1,3 +1,16 @@
+# 2.4.0 (Required minimum CE version for this is 6.1.0)
+## Added
+- Added support for selecting the ingestion format (ECS or JSON) from the plugin configuration.
+- Added support for invoking mapping validation separately.
+- Added support for nested JSON fields in ECS and JSON transformation.
+- Added resolution for the error logs.
+- Added missing validation for the "json" taxonomy in JSON format mappings.
+
+## Fixed
+- Fixed handling of zero, empty, and default field values in mappings.
+- Fixed JSON format subtype lookups so unmapped subtypes are skipped instead of failing the entire batch.
+- Fixed ingestion reporting as successful when server delivery fails.
+
 # 2.3.0
 ## Fixed
 - Bug Fixes and socket connection handling.

@@ -153,10 +153,40 @@ class ElasticValidator(object):
             )
             return False
 
+        taxonomy = mappings.get("taxonomy", {})
+        if not taxonomy:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Validation error occurred while"
+                    " validating JSON schema. No taxonomy found in the"
+                    " mapping file."
+                ),
+                resolution=(
+                    "Ensure that the mapping file contains a non-empty"
+                    ' "taxonomy" with the alerts and/or events data types.'
+                ),
+            )
+            return False
+
         # Validate the schema of all taxonomy
-        for data_type, dtype_taxonomy in mappings["taxonomy"].items():
+        for data_type, dtype_taxonomy in taxonomy.items():
             if data_type == "json":
-                self.validate_json(dtype_taxonomy)
+                try:
+                    self.validate_json(dtype_taxonomy)
+                except JsonSchemaValidationError as err:
+                    self.logger.error(
+                        message=(
+                            f"{self.log_prefix}: Validation error occurred"
+                            " while validating JSON schema for "
+                            f'type "{data_type}". Error: {err}'
+                        ),
+                        resolution=(
+                            "Ensure that the mapping file provided in the"
+                            " Settings > Log Shipper > Mapping is valid."
+                        ),
+                        details=str(traceback.format_exc()),
+                    )
+                    return False
             else:
                 for subtype, subtype_taxonomy in dtype_taxonomy.items():
                     try:
@@ -166,13 +196,18 @@ class ElasticValidator(object):
                             message=(
                                 f"{self.log_prefix}: Validation error occurred"
                                 " while validating JSON schema for "
-                                f'type "{data_type}" and subtype "{subtype}. '
+                                f'type "{data_type}" and subtype "{subtype}". '
                                 f"Error: {err}"
+                            ),
+                            resolution=(
+                                "Ensure that the mapping file provided in the"
+                                " Settings > Log Shipper > Mapping is valid."
                             ),
                             details=str(traceback.format_exc()),
                         )
                         return False
-            return True
+
+        return True
 
     def validate_elastic_map(self, mappings):
         """Validate field JSON mappings.

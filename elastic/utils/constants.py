@@ -38,11 +38,20 @@ SEVERITY_MEDIUM = "Medium"
 SEVERITY_HIGH = "High"
 SEVERITY_VERY_HIGH = "Very-High"
 SEVERITY_UNKNOWN = "Unknown"
+SEVERITY_INFO = "Info"
 MODULE_NAME = "CLS"
 PLATFORM_NAME = "Elastic"
 PLUGIN_NAME = "Elastic"
 BATCH_SIZE = 100
-PLUGIN_VERSION = "2.3.0"
+PLUGIN_VERSION = "2.4.0"
+
+VALIDATION_ERROR_MESSAGE = "Validation error occurred."
+
+# Socket connect/send timeout in seconds.
+SOCKET_TIMEOUT = 60
+
+# Number of log(s) handed to push() per thread.
+DEFAULT_CHUNK_SIZE = 2000
 SEVERITY_MAP = {
     "low": SEVERITY_LOW,
     "med": SEVERITY_MEDIUM,
@@ -62,6 +71,36 @@ SEVERITY_MAP = {
     "9": SEVERITY_VERY_HIGH,
     "10": SEVERITY_VERY_HIGH,
 }
+
+AUDIT_SEVERITY_MAP = {
+    "low": SEVERITY_LOW,
+    "med": SEVERITY_MEDIUM,
+    "medium": SEVERITY_MEDIUM,
+    "high": SEVERITY_HIGH,
+    "very-high": SEVERITY_HIGH,
+    "critical": SEVERITY_HIGH,
+    "0": SEVERITY_UNKNOWN,
+    "1": SEVERITY_HIGH,
+    "2": SEVERITY_MEDIUM,
+    "3": SEVERITY_UNKNOWN,
+    "4": SEVERITY_LOW,
+    "5": SEVERITY_UNKNOWN,
+    "6": SEVERITY_INFO,
+    "7": SEVERITY_UNKNOWN,
+    "8": SEVERITY_UNKNOWN,
+    "9": SEVERITY_UNKNOWN,
+    "10": SEVERITY_UNKNOWN,
+}
+
+# Headers supported by the ECS generator.
+POSSIBLE_HEADERS = [
+    "metadata.event_timestamp",
+    "metadata.product_name",
+    "metadata.product_version",
+    "metadata.product_event_type",
+    "metadata.event_type",
+    "security_result.severity",
+]
 
 BOOLEAN_FIELDS = [
     "netskope.alerts.ml_detection",

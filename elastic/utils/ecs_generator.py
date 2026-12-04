@@ -36,12 +36,14 @@ import collections
 import datetime
 import traceback
 
-from .elastic_constants import (
+from .constants import (
+    AUDIT_SEVERITY_MAP,
     SEVERITY_MAP,
     SEVERITY_UNKNOWN,
     BOOLEAN_FIELDS,
+    POSSIBLE_HEADERS,
 )
-from .elastic_exceptions import ECSTypeError
+from .exceptions import ECSTypeError
 from netskope.integrations.cls.utils.sanitizer import *
 from netskope.integrations.cls.utils.converter import *
 
@@ -67,6 +69,10 @@ class ECSGenerator(object):
         self._severity_sanitizer = str_sanitizer(
             "Unknown|Low|Medium|High|Very-High"
         )
+        # Number of field/header values ignored because of an error. The
+        # individual failures are logged at debug level, the caller reports
+        # this counter as a summary.
+        self.failed_fields = 0
         self.valid_extensions = self._valid_extensions()
         self.extension_converters = self._type_converter()
 
@@ -211,7 +217,10 @@ class ECSGenerator(object):
     def log_invalid_header(
         self, possible_headers, headers, data_type, subtype
     ):
-        """Issues log in case of invalid header found in mappings.
+        """Issues a log in case of invalid header found in mappings.
+
+        This is a configuration level problem, so it is expected to be called
+        once per batch and not once per record.
 
         Args:
             possible_headers: Possible ECS headers
@@ -220,14 +229,16 @@ class ECSGenerator(object):
             subtype: Subtype of data type for which ECS event is being
             generated
         """
-        for configured_header in list(headers.keys()):
-            if configured_header not in possible_headers:
-                self.logger.error(
-                    f"{self.log_prefix}: [{data_type}][{subtype}] -"
-                    " Found invalid header configured in elastic"
-                    f' mapping file: "{configured_header}". Header '
-                    "field will be ignored."
-                )
+        invalid_headers = [
+            header for header in headers if header not in possible_headers
+        ]
+        if invalid_headers:
+            self.logger.info(
+                f"{self.log_prefix}: [{data_type}][{subtype}] Found invalid"
+                " header(s) configured in elastic mapping file:"
+                f' "{", ".join(invalid_headers)}". Header field(s) will be'
+                " ignored."
+            )
 
     def get_json_structure(self, ecs_field_data, ecs_field, value):
         """Get JSON structure from ecs field."""
@@ -283,20 +294,22 @@ class ECSGenerator(object):
             try:
                 value = self.extension_converters[name].converter(value, name)
             except KeyError:
-                self.logger.error(
+                self.failed_fields += 1
+                self.logger.debug(
                     message=(
-                        f"{self.log_prefix}: [{data_type}][{subtype}] - An "
+                        f"{self.log_prefix}: [{data_type}][{subtype}] An "
                         f"error occurred while generating ECS data for field:"
-                        f' "{name}". Could not find the field in the  '
-                        '"valid_extensions". Field will be ignored'
+                        f' "{name}". Could not find the field in the '
+                        '"valid_extensions". Field will be ignored.'
                     ),
                     details=str(traceback.format_exc()),
                 )
                 continue
             except Exception as err:
-                self.logger.error(
+                self.failed_fields += 1
+                self.logger.debug(
                     message=(
-                        f"{self.log_prefix}: [{data_type}][{subtype}] - An "
+                        f"{self.log_prefix}: [{data_type}][{subtype}] An "
                         "error occurred while generating ECS data for field: "
                         f'"{name}". Error: {err}. Field will be ignored.'
                     ),
@@ -317,9 +330,10 @@ class ECSGenerator(object):
                 ):
                     extension_pairs[current] = ""
             except KeyError:
-                self.logger.error(
+                self.failed_fields += 1
+                self.logger.debug(
                     message=(
-                        f"{self.log_prefix}: [{data_type}][{subtype}] - An "
+                        f"{self.log_prefix}: [{data_type}][{subtype}] An "
                         f"error occurred while generating ECS data for field: "
                         f'"{name}". Could not find the field in the '
                         '"valid_extensions". Field will be ignored.'
@@ -327,44 +341,40 @@ class ECSGenerator(object):
                     details=str(traceback.format_exc()),
                 )
             except Exception as err:
-                self.logger.error(
+                self.failed_fields += 1
+                self.logger.debug(
                     message=(
-                        f"{self.log_prefix}: [{data_type}][{subtype}] - An "
+                        f"{self.log_prefix}: [{data_type}][{subtype}] An "
                         f"error occurred while generating ECS data for field: "
                         f'"{name}". Error: {err}. Field will be ignored.'
                     ),
                     details=str(traceback.format_exc()),
                 )
 
-        possible_headers = [
-            "metadata.event_timestamp",
-            "metadata.product_name",
-            "metadata.product_version",
-            "metadata.product_event_type",
-            "metadata.event_type",
-            "security_result.severity",
-        ]
-
-        self.log_invalid_header(possible_headers, headers, data_type, subtype)
-
         # Append the ECS version
         header_pairs = {}
 
         # Append other headers if available
-        for header in possible_headers:
+        for header in POSSIBLE_HEADERS:
             if header in headers:
                 try:
                     if header == "security_result.severity":
-                        headers[header] = SEVERITY_MAP.get(
+                        severity_map = (
+                            AUDIT_SEVERITY_MAP
+                            if str(subtype).lower() == "audit"
+                            else SEVERITY_MAP
+                        )
+                        headers[header] = severity_map.get(
                             str(headers[header]).lower(), SEVERITY_UNKNOWN
                         )
                     header_pairs[header] = self.get_header_value(
                         header, headers
                     )
                 except Exception as err:
-                    self.logger.error(
+                    self.failed_fields += 1
+                    self.logger.debug(
                         message=(
-                            f"{self.log_prefix}: [{data_type}][{subtype}] - An"
+                            f"{self.log_prefix}: [{data_type}][{subtype}] An"
                             f" error occurred while generating ECS data for"
                             f' header field: "{header}". Error: {err}. '
                             "Field will be ignored."

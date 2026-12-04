@@ -1,21 +1,106 @@
 {
     "name": "Web Page IOC Scraper",
     "id": "external_website",
-    "version": "2.0.0",
-    "description": "This plugin is used to pull IOCs of type URL, Domain, IPv4, IPv6, MD5 and SHA256 from any public website. This plugin does not support sharing of IOCs or performing any actions. This plugin supports pull retraction of IOCs from any public website.",
+    "version": "2.1.0",
+    "description": "This plugin is used to pull IOCs of type URL, Domain, IPv4, IPv6, IPv4 CIDR, IPv6 CIDR, MD5 and SHA256 from any public website or from a file in a private GitHub or Gitea repository. This plugin does not support sharing of IOCs or performing any actions. This plugin supports pull retraction of IOCs.",
     "patch_supported": false,
-    "minimum_version": "5.1.2",
+    "minimum_version": "7.0.0",
     "push_supported": false,
     "fetch_retraction_info": true,
     "module": "CTE",
     "configuration": [
         {
-            "label": "Website URL",
+            "label": "Source Type",
+            "key": "source_type",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Public Website",
+                    "value": "public"
+                },
+                {
+                    "key": "Private Repository - GitHub",
+                    "value": "github_private"
+                },
+                {
+                    "key": "Private Repository - Gitea",
+                    "value": "gitea_private"
+                }
+            ],
+            "mandatory": true,
+            "default": "public",
+            "description": "Select where the IOC(s) are pulled from. 'Public Website' pulls from any publicly accessible URL. 'Private Repository - GitHub' and 'Private Repository - Gitea' pull a file from a private repository using an Access Token."
+        },
+        {
+            "label": "URL",
             "key": "url",
             "type": "text",
             "mandatory": true,
             "default": "",
-            "description": "Add URL of public website from where you want to pull data."
+            "description": "URL to pull IOC(s) from. Public Website: URL of the public website. GitHub: API contents URL https://api.github.com/repos/<owner>/<repository>/contents/<file path>?ref=<branch> or raw URL https://raw.githubusercontent.com/<owner>/<repository>/<branch>/<file path>. Gitea: raw file URL http(s)://<host>/<owner>/<repository>/raw/branch/<branch>/<file path>."
+        },
+        {
+            "label": "Access Token",
+            "key": "access_token",
+            "type": "password",
+            "mandatory": true,
+            "default": "",
+            "condition": {
+                "key": "source_type",
+                "values": [
+                    "github_private",
+                    "gitea_private"
+                ]
+            },
+            "description": "Access Token used to read the file from the private repository. GitHub: fine-grained personal access token with 'Contents' read-only permission on the repository, or a classic token with the 'repo' scope. Gitea: access token with the 'read:repository' scope."
+        },
+        {
+            "label": "Gitea Parsing Method",
+            "key": "gitea_parsing_method",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "IOC Records (JSON)",
+                    "value": "ioc_records"
+                },
+                {
+                    "key": "Pattern Extraction",
+                    "value": "pattern_extraction"
+                }
+            ],
+            "mandatory": true,
+            "default": "ioc_records",
+            "condition": {
+                "key": "source_type",
+                "values": [
+                    "gitea_private"
+                ]
+            },
+            "description": "Select how IOC(s) are read from the Gitea file. 'IOC Records (JSON)' reads a JSON array of records such as [{\"value\": \"1.2.3.4\", \"type\": \"ipv4\", \"severity\": \"high\", \"comment\": \"...\"}], where 'type' is one of ipv4, ipv6, ipv4_cidr, ipv6_cidr, domain, url, sha256, md5 (detected from the value when not provided). Optional record fields: severity, comment, reputation (1-10), tags, firstSeen, lastSeen, expiresAt (ISO 8601 or Unix epoch) and extendedInformation (http/https URL). Missing or invalid optional fields use the CE default value. 'Pattern Extraction' finds IOC(s) anywhere in the file, the same way as for Public Website, using the 'File Type' and 'Extract Domains from URL' parameters."
+        },
+        {
+            "label": "Enable Tagging",
+            "key": "enable_tagging",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "yes"
+                },
+                {
+                    "key": "No",
+                    "value": "no"
+                }
+            ],
+            "mandatory": false,
+            "default": "yes",
+            "condition": {
+                "key": "source_type",
+                "values": [
+                    "gitea_private"
+                ]
+            },
+            "description": "Select 'Yes' to apply the 'tags' field of each IOC record to the IOC in CE. Tags that do not exist in CE are created. Select 'No' to ignore the 'tags' field, so no tags are applied or created. Applicable only when 'Gitea Parsing Method' is 'IOC Records (JSON)'."
         },
         {
             "label": "Type of Threat data to pull",
@@ -45,6 +130,14 @@
                 {
                     "key": "IPv6",
                     "value": "ipv6"
+                },
+                {
+                    "key": "IPv4 CIDR",
+                    "value": "ipv4_cidr"
+                },
+                {
+                    "key": "IPv6 CIDR",
+                    "value": "ipv6_cidr"
                 }
             ],
             "default": [
@@ -53,10 +146,12 @@
                 "url",
                 "domain",
                 "ipv4",
-                "ipv6"
+                "ipv6",
+                "ipv4_cidr",
+                "ipv6_cidr"
             ],
             "mandatory": true,
-            "description": "Type of Threat data to pull. Allowed values are SHA256, MD5, URL, Domain, IPv4, IPv6."
+            "description": "Type of Threat data to pull. Allowed values are SHA256, MD5, URL, Domain, IPv4, IPv6, IPv4 CIDR, IPv6 CIDR. For 'IOC Records (JSON)', IP values are classified by value, so a CIDR range declared as 'ipv4' is pulled as IPv4 CIDR."
         },
         {
             "label": "File Type",
@@ -82,7 +177,7 @@
             ],
             "mandatory": true,
             "default": "plain_text",
-            "description": "Select the format of the data returned by the configured URL. Note: If the selected format does not match the actual response format, a validation error will be raised."
+            "description": "Select the format of the data returned by the configured URL. Note: If the selected format does not match the actual response format, a validation error will be raised. Not applicable when 'Gitea Parsing Method' is 'IOC Records (JSON)'."
         },
         {
             "label": "Extract Domains from URL",
@@ -100,7 +195,25 @@
             ],
             "mandatory": false,
             "default": "yes",
-            "description": "Choose whether to extract only the domain name or use the entire URL. For example, if the URL is google.com/abc/xyz, selecting 'Yes' will extract google.com, while selecting 'No' will use the full URL google.com/abc/xyz. Note: This setting is applicable only when the IOC type 'URL' is selected in the 'Type of Threat Data to Pull' configuration parameter."
+            "description": "Choose whether to extract only the domain name or use the entire URL. For example, if the URL is google.com/abc/xyz, selecting 'Yes' will extract google.com, while selecting 'No' will use the full URL google.com/abc/xyz. Note: This setting is applicable only when the IOC type 'URL' is selected in the 'Type of Threat Data to Pull' configuration parameter. Not applicable when 'Gitea Parsing Method' is 'IOC Records (JSON)'."
+        },
+        {
+            "label": "Use CE Proxy",
+            "key": "use_proxy",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "yes"
+                },
+                {
+                    "key": "No",
+                    "value": "no"
+                }
+            ],
+            "mandatory": false,
+            "default": "yes",
+            "description": "Choose whether this configuration sends its requests through the proxy configured in Settings > General > Proxy. Select 'No' when the URL is on an internal server that the proxy cannot reach, for example a private Gitea server on the internal network. Has no effect when no proxy is configured in CE."
         }
     ]
 }

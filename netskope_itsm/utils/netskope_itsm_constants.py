@@ -43,6 +43,18 @@ IGNORED_RAW_KEYS = [
     "user",
     "timestamp",
 ]
+# Events have no dedicated app/appCategory/type model fields (unlike Alert),
+# so those must stay in rawData to remain usable by mappings and business
+# rules. file_type is kept out here since it is already carried on the
+# Event model via the fileType field.
+EVENT_IGNORED_RAW_KEYS = [
+    "_id",
+    "alert_name",
+    "alert_type",
+    "file_type",
+    "user",
+    "timestamp",
+]
 REQUEST_RATE_LIMIT_DELAY = 30
 REQUEST_RATE_LIMIT_DELAY_ON_ERROR = 2
 MAX_API_CALLS = 4
@@ -51,7 +63,7 @@ INCIDENT_DETAILS_LINK = "{tenant_url}/ns#/incmgmt?view=detail&incidentId={dlp_in
 MODULE_NAME = "CTO"
 PLUGIN_NAME = "Netskope CTO"
 PLATFORM_NAME = "Netskope"
-PLUGIN_VERSION = "2.5.1"
+PLUGIN_VERSION = "2.6.0"
 DEFAULT_STATUS_VALUE_MAP = {
     "New": "new",
     "In Progress": "in_progress",

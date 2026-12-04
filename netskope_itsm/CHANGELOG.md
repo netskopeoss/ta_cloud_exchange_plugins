@@ -1,3 +1,8 @@
+# 2.6.0 (Requires minimum Cloud Exchange version 7.0.0 and minimum Netskope Provider version 1.7.0)
+## Added
+- Added support for pulling Page, Application, Audit, Infrastructure, Network and Client Status events (in addition to the existing Incident and Endpoint events), matching the event types supported by the CLS Netskope plugin.
+- Added coordinated cleanup of the shared client status iterator so it is removed only once no Netskope plugin (CRE, CLS or CTO) is using it.
+
 # 2.5.1 (Requires minimum Cloud Exchange version 7.0.0 and minimum Netskope Provider version 1.7.0)
 ## Fixed
 - Fixed field data normalization so list/dict values (e.g. forensics_dlp_match_info) are stored as valid JSON string instead of a Python-literal string, allowing downstream consumers to JSON-parse them.

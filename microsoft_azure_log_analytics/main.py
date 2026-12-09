@@ -36,6 +36,7 @@ import datetime
 import re
 import traceback
 import json
+import math
 from typing import Dict, List, Tuple, Union
 from urllib.parse import urlparse
 from jsonpath import jsonpath
@@ -228,6 +229,27 @@ class AzureLogAnalyticsPlugin(PluginBase):
             )
             raise err
 
+    @staticmethod
+    def _sanitize_floats(obj):
+        """Replace NaN/Infinity floats with None before JSON serialization.
+
+        The DCR Logs Ingestion API enforces strict RFC 8259 JSON compliance
+        and rejects payloads containing NaN or Infinity literals.  Python's
+        json.dumps() emits those literals by default, so they are replaced
+        with None (serialized as JSON null), which is the correct
+        representation for a missing or unknown numeric value.
+        """
+        if isinstance(obj, list):
+            return [AzureLogAnalyticsPlugin._sanitize_floats(v) for v in obj]
+        if isinstance(obj, dict):
+            return {
+                k: AzureLogAnalyticsPlugin._sanitize_floats(v)
+                for k, v in obj.items()
+            }
+        if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+            return None
+        return obj
+
     def _ingest_chunks(
         self,
         chunks: List,
@@ -259,7 +281,7 @@ class AzureLogAnalyticsPlugin(PluginBase):
             chunk = pending.pop(0)
             page += 1
             try:
-                body = json.dumps(chunk)
+                body = json.dumps(self._sanitize_floats(chunk))
                 if len(body) > MAX_CHUNK_SIZE_BYTES and len(chunk) > 1:
                     # Fallback: the fast size estimate of split_into_size
                     # can be lower than the body for non-ASCII data, which
@@ -1239,7 +1261,9 @@ class AzureLogAnalyticsPlugin(PluginBase):
                     ),
                     url=url_endpoint,
                     method="POST",
-                    data=json.dumps([]),
+                    data=json.dumps(
+                        [{"TimeGenerated": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}]
+                    ),
                     headers=auth_header,
                     verify=self.ssl_validation,
                     proxies=self.proxy,

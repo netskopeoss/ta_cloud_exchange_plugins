@@ -1,12 +1,12 @@
 {
     "name": "Netskope Ticket Orchestrator",
-    "description": "This plugin is used to pull Alerts (DLP, Malware, Policy, Compromised Credential, Malsite, Quarantine, Remediation, Security Assessment, Watchlist, UBA, CTEP, Device, and Content) and Events (Incident and Endpoint) from Netskope Tenant. It also supports updating and resolving incidents on Netskope Tenant.",
+    "description": "This plugin is used to pull Alerts (DLP, Malware, Policy, Compromised Credential, Malsite, Quarantine, Remediation, Security Assessment, Watchlist, UBA, CTEP, Device, and Content) and Events (Page, Application, Audit, Infrastructure, Network, Incident, Endpoint and Client Status) from Netskope Tenant. It also supports updating and resolving incidents on Netskope Tenant.",
     "id": "netskope_itsm",
     "netskope": true,
     "pulling_supported": true,
     "receiving_supported": true,
     "sharing_supported": true,
-    "version": "2.5.1",
+    "version": "2.6.0",
     "module": "CTO",
     "minimum_version": "7.0.0",
     "minimum_provider_version": "1.7.0",
@@ -32,8 +32,14 @@
             "Content"
         ],
         "events": [
+            "page",
+            "application",
+            "audit",
+            "infrastructure",
+            "network",
             "incident",
-            "endpoint"
+            "endpoint",
+            "clientstatus"
         ]
     },
     "configuration": [
@@ -134,12 +140,36 @@
                     "type": "multichoice",
                     "choices": [
                         {
+                            "key": "Page",
+                            "value": "page"
+                        },
+                        {
+                            "key": "Application",
+                            "value": "application"
+                        },
+                        {
+                            "key": "Audit",
+                            "value": "audit"
+                        },
+                        {
+                            "key": "Infrastructure",
+                            "value": "infrastructure"
+                        },
+                        {
+                            "key": "Network",
+                            "value": "network"
+                        },
+                        {
                             "key": "Incident",
                             "value": "incident"
                         },
                         {
                             "key": "Endpoint",
                             "value": "endpoint"
+                        },
+                        {
+                            "key": "Client Status",
+                            "value": "clientstatus"
                         }
                     ],
                     "default": [

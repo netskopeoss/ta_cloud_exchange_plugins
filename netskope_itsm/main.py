@@ -46,6 +46,7 @@ from .utils.netskope_itsm_constants import (
     MAX_API_CALLS,
     PLUGIN_VERSION,
     IGNORED_RAW_KEYS,
+    EVENT_IGNORED_RAW_KEYS,
     INCIDENT_BATCH_SIZE,
     INCIDENT_UPDATE_API,
     VALID_SEVERITY_VALUES,
@@ -214,18 +215,93 @@ class NetskopePlugin(PluginBase):
                 tenant_name = helper.get_tenant_itsm(self.name).name
             provider = plugin_provider_helper.get_provider(tenant_name=tenant_name)
 
+            # Detect whether a saved configuration already exists (i.e. this
+            # is not the first save) so we only release a client_status
+            # subscription that was previously registered.
+            tenant_configuration = {}
+            try:
+                tenant_configuration = helper.get_tenant_itsm(self.name).parameters
+            except Exception:
+                tenant_configuration = {}
+
             type_map = {}
             if config.get("alert_types"):
                 type_map["alerts"] = config["alert_types"]
             if config.get("event_types"):
                 type_map["events"] = config["event_types"]
+
+            # client_status is pulled through a dedicated shared iterator on
+            # the provider (not a standard Data Export event), so it must be
+            # excluded from the permission check and instead managed through
+            # the provider's client_status subscriber registry.
+            modified_type_map = type_map.copy()
+            clientstatus_requested = (
+                "events" in modified_type_map
+                and "clientstatus" in modified_type_map.get("events", [])
+            )
+            if clientstatus_requested:
+                modified_type_map["events"] = [
+                    event_type
+                    for event_type in modified_type_map.get("events", [])
+                    if event_type != "clientstatus"
+                ]
+            elif tenant_configuration:
+                logger_msg = (
+                    "releasing the client status subscription for "
+                    f"configuration '{self.name}'"
+                )
+                try:
+                    provider.unregister_client_status_consumer("cto", self.name)
+                except Exception as exp:
+                    self.logger.error(
+                        message=(
+                            f"{self.log_prefix}: Unexpected error occurred "
+                            f"while {logger_msg}. Error: {exp}"
+                        ),
+                        details=traceback.format_exc(),
+                        resolution=(
+                            "Check the Netskope Provider logs for this "
+                            "tenant, then re-save or disable this "
+                            "configuration to retry."
+                        ),
+                    )
+
             try:
-                provider.permission_check(type_map, plugin_name=self.plugin_name, configuration_name=self.name)
+                provider.permission_check(
+                    modified_type_map,
+                    plugin_name=self.plugin_name,
+                    configuration_name=self.name,
+                )
             except ValueError as error:
                 return ValidationResult(
                     success=False,
                     message=str(error),
                 )
+
+            # Register only after all other validations pass — prevents a
+            # stale True subscriber leaf when permission_check fails and the
+            # plugin stays disabled.
+            if clientstatus_requested:
+                logger_msg = (
+                    "registering the client status subscription for "
+                    f"configuration '{self.name}'"
+                )
+                try:
+                    provider.register_client_status_consumer("cto", self.name)
+                except Exception as exp:
+                    self.logger.error(
+                        message=(
+                            f"{self.log_prefix}: Unexpected error occurred "
+                            f"while {logger_msg}. Error: {exp}"
+                        ),
+                        details=traceback.format_exc(),
+                        resolution=(
+                            "Check the Netskope Provider logs for this "
+                            "tenant, then re-save or disable this "
+                            "configuration to retry."
+                        ),
+                    )
+                    return ValidationResult(success=False, message=str(exp))
         elif name == "incident_update_config":
             config = configuration.get(name, {})
             if "user_email" not in config or not isinstance(config["user_email"], str):
@@ -401,7 +477,7 @@ class NetskopePlugin(PluginBase):
         else:
             return self.configuration.get("params", {}).get("event_types", [])
 
-    def _get_raw_dict(self, data):
+    def _get_raw_dict(self, data, ignored_keys=IGNORED_RAW_KEYS):
         """Get raw dict."""
 
         def _normalize(value):
@@ -431,7 +507,7 @@ class NetskopePlugin(PluginBase):
         data_item = {
             k: _normalize(v)
             for k, v in data.items()
-            if k not in IGNORED_RAW_KEYS
+            if k not in ignored_keys
         }
         assignee = data_item.get("assignee")
         if "assignee" in data_item.keys() and (
@@ -442,13 +518,17 @@ class NetskopePlugin(PluginBase):
 
     def convert_raw_data_in_model(self, raw_data: dict):
         """Convert raw data in model."""
-        raw_fields = self._get_raw_dict(raw_data)
-        if self.data_type == DataType.EVENT:
+        is_event = self.data_type == DataType.EVENT
+        raw_fields = self._get_raw_dict(
+            raw_data,
+            EVENT_IGNORED_RAW_KEYS if is_event else IGNORED_RAW_KEYS,
+        )
+        if is_event:
             return Event(
                 id=raw_data["_id"],
                 eventType=self.sub_type,
                 user=raw_data.get("user"),
-                fileType=raw_data["file_type"],
+                fileType=raw_data.get("file_type"),
                 timestamp=datetime.fromtimestamp(raw_data["timestamp"]),
                 rawData=raw_fields,
             )
@@ -472,16 +552,23 @@ class NetskopePlugin(PluginBase):
         # all_alerts = helper.alerts
         all_data = self.data
 
+        skipped = 0
+        last_tb = None
         for raw_data in all_data:
             try:
                 results.append(self.convert_raw_data_in_model(raw_data))
-            except KeyError:
-                self.logger.error(
-                    "Error occurred while getting fields from "
-                    f"alert with id={raw_data.get('_id')}.",
-                    details=traceback.format_exc(),
-                    error_code="CTO_1021",
-                )
+            except (KeyError, TypeError, ValueError):
+                skipped += 1
+                last_tb = traceback.format_exc()
+        if skipped:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Skipped {skipped} {self.sub_type} "
+                    "alert(s)/event(s) with missing or invalid id/timestamp."
+                ),
+                details=last_tb,
+                error_code="CTO_1021",
+            )
         filters = self.configuration.get("params", {}).get("filters", {}) or {}
         query = filters.get("mongo", "{}")
         try:
@@ -925,7 +1012,30 @@ class NetskopePlugin(PluginBase):
         )
 
     def cleanup(self, action_type: str):
-        """Unsert Incident option."""
+        """Tear down per-plugin provider state when this CTO plugin is
+        disabled or deleted.
+
+        Performs two actions on the associated provider:
+          1. Unsets the DLP incident enrichment option for this plugin via
+             ``update_incident_enrichment_option_to_storage``.
+          2. Releases this plugin's hold on the shared client_status iterator
+             via ``unregister_client_status_consumer`` with ``deleted``
+             derived from ``action_type``:
+
+              * ``action_type == "delete"`` -> ``deleted=True``: the leaf is
+                removed from the subscriber registry entirely.
+              * ``action_type == "disable"`` (or anything else) ->
+                ``deleted=False``: the leaf is set to False (config still
+                exists but is opted out of client_status).
+
+        If this call drops the last active subscriber, the provider will
+        delete the shared iterator on the tenant.
+
+        Args:
+            action_type (str): Cleanup action identifier passed by the
+                framework — typically the value of ``ActionType.DELETE``
+                (``"delete"``) or ``ActionType.DISABLE`` (``"disable"``).
+        """
         tenant_name = helper.get_tenant_itsm(self.name).name
         provider = plugin_provider_helper.get_provider(
             tenant_name=tenant_name
@@ -938,6 +1048,27 @@ class NetskopePlugin(PluginBase):
             incident_enrichment_option="no",
             operation="unset",
         )
+
+        logger_msg = (
+            "releasing the client status subscription for configuration "
+            f"'{self.name}' (action_type={action_type})"
+        )
+        try:
+            provider.unregister_client_status_consumer(
+                "cto", self.name, deleted=(action_type == "delete")
+            )
+        except Exception as exp:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred while "
+                    f"{logger_msg}. Error: {exp}"
+                ),
+                details=traceback.format_exc(),
+                resolution=(
+                    "Check the Netskope Provider logs for this tenant, "
+                    "then re-save or disable this configuration to retry."
+                ),
+            )
 
     def get_default_custom_mappings(self) -> list[CustomFieldsSectionWithMappings]:
         """

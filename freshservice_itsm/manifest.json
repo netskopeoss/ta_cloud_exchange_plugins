@@ -1,0 +1,52 @@
+{
+  "name": "Freshservice",
+  "description": "This plugin is used to create tickets for selected Freshservice workspace on the Freshservice platform. It also supports updating tickets and syncing their status.",
+  "id": "freshservice_itsm",
+  "pulling_supported": false,
+  "receiving_supported": true,
+  "version": "1.0.0",
+  "module": "CTO",
+  "minimum_version": "6.1.0",
+  "configuration": [
+    {
+      "label": "Authentication",
+      "name": "auth",
+      "type": "step",
+      "fields": [
+        {
+          "label": "Freshservice URL",
+          "key": "freshservice_url",
+          "type": "text",
+          "default": "",
+          "mandatory": true,
+          "placeholder": "e.g. https://acme.freshservice.com",
+          "description": "URL of your Freshservice account. e.g. https://<your-domain>.freshservice.com."
+        },
+        {
+          "label": "API Key",
+          "key": "api_key",
+          "type": "password",
+          "default": "",
+          "mandatory": true,
+          "description": "API key of the Freshservice agent used by the plugin. API key can be found on the 'Profile picture > Profile settings > Your API Key' page."
+        }
+      ]
+    },
+    {
+      "label": "Configuration Parameters",
+      "name": "params",
+      "type": "step",
+      "fields": [
+        {
+          "label": "Requester Email",
+          "key": "requester_email",
+          "type": "text",
+          "default": "",
+          "mandatory": true,
+          "placeholder": "e.g. netskope-ce@example.com",
+          "description": "Email address of an active Freshservice requester or agent to be used as the ticket requester. If the Requester Email field is mapped in the queue configuration, the mapped email address will override this value."
+        }
+      ]
+    }
+  ]
+}

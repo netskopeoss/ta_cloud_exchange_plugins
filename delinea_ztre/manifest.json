@@ -1,0 +1,50 @@
+{
+  "name": "Delinea",
+  "id": "delinea_ztre",
+  "version": "1.0.0",
+  "module": "CRE",
+  "minimum_version": "6.1.0",
+  "description": "This plugin fetches users from the Access > Users page on the Delinea platform. It supports the actions User Group Management on Delinea Platform local groups.",
+  "configuration": [
+    {
+      "label": "Tenant URL",
+      "key": "url",
+      "type": "text",
+      "default": "",
+      "mandatory": true,
+      "description": "URL of your Delinea platform tenant. e.g. https://<tenant>.delinea.app.",
+      "placeholder": "https://<tenant>.delinea.app"
+    },
+    {
+      "label": "Username",
+      "key": "username",
+      "type": "text",
+      "default": "",
+      "mandatory": true,
+      "description": "Username of the Delinea Platform service user. Create a service user in your Delinea admin portal (Access > Users).",
+      "placeholder": "cre-service-user"
+    },
+    {
+      "label": "Password",
+      "key": "password",
+      "type": "password",
+      "default": "",
+      "mandatory": true,
+      "description": "Password of the Delinea Platform service user."
+    },
+    {
+      "label": "Fetch Additional Details",
+      "key": "fetch_additional_details",
+      "type": "multichoice",
+      "choices": [
+        {
+          "key": "User Group Membership",
+          "value": "user_group_membership"
+        }
+      ],
+      "default": [],
+      "mandatory": false,
+      "description": "Additional details to fetch for each user. Select 'User Group Membership' to fill the 'Group Membership' field of the Users entity. Each detail selected here adds API calls to every update cycle."
+    }
+  ]
+}

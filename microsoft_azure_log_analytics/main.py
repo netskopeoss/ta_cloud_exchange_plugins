@@ -685,7 +685,9 @@ class AzureLogAnalyticsPlugin(PluginBase):
                 if not column:
                     continue
                 flat[column] = value
-        flat["TimeGenerated"] = f"{datetime.datetime.now()}"
+        flat["TimeGenerated"] = datetime.datetime.utcnow().strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
         flat["Application"] = log_source_identifier
         flat["DataType"] = data_type
         flat["SubType"] = subtype
@@ -734,12 +736,23 @@ class AzureLogAnalyticsPlugin(PluginBase):
     ) -> Dict:
         """Wrap a single record/CEF-string into the single_table envelope
         columns expected by the destination Custom Log Table."""
+        # DCR stream declaration defines RawData as type string.
+        # Dicts/lists must be JSON-serialised; float-sanitise first so that
+        # NaN/Infinity values do not raise ValueError inside json.dumps.
+        if isinstance(payload, (dict, list)):
+            raw_data_value = json.dumps(
+                AzureLogAnalyticsPlugin._sanitize_floats(payload)
+            )
+        else:
+            raw_data_value = payload
         return {
-            "RawData": payload,
+            "RawData": raw_data_value,
             "Application": log_source_identifier,
             "DataType": data_type,
             "SubType": subtype,
-            "TimeGenerated": f"{datetime.datetime.now()}",
+            "TimeGenerated": datetime.datetime.utcnow().strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
         }
 
     def _transform_per_data_type(

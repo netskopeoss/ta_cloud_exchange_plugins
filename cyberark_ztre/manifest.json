@@ -1,35 +1,55 @@
 {
-  "name": "CyberArk",
-  "description": "CyberArk plugin fetches users and their risk levels from the **Core Services > Users** page of the Identity Administration portal. To fetch the risk levels the user must have the Behavioral Analytics portal enabled for their CyberArk tenant. This plugin also performs action on CyberArk users like - Add users to a role and Remove users from a role.\n\nNetskope normalization score mapping => Risk Level Unknown: N/A, Risk Level Normal: 875, Risk Level Low: 625, Risk Level Medium: 375, Risk Level High: 125.",
-  "id": "cyberark_ztre",
-  "module": "CRE",
-  "netskope": false,
-  "version": "1.0.0",
-  "minimum_version": "5.1.0",
-  "configuration": [
-    {
-      "label": "Tenant URL",
-      "key": "url",
-      "type": "text",
-      "default": "",
-      "mandatory": true,
-      "description": "Tenant URL for CyberArk. Example - 'https://<Tenant_ID>.id.cyberark.cloud' or 'https://<Tenant_ID>.id.idaptive.com'."
-    },
-    {
-      "label": "Username",
-      "key": "service_user",
-      "type": "text",
-      "default": "",
-      "mandatory": true,
-      "description": "Username for CyberArk. Make sure to include the domain(suffix) example - user@domain."
-    },
-    {
-      "label": "Password",
-      "key": "service_password",
-      "type": "password",
-      "default": "",
-      "mandatory": true,
-      "description": "Password associated with your CyberArk username."
-    }
-  ]
+    "name": "Palo Alto Networks IDIRA",
+    "description": "This plugin is used to pull User details and their risk levels from the Inventory > Identities > Users page of the Palo Alto Networks IDIRA Identity Administration portal. It also supports the 'Add to Role' and 'Remove from Role' actions and the 'Add/Remove Additional Attribute Value' action on Palo Alto Networks IDIRA users.",
+    "id": "cyberark_ztre",
+    "module": "CRE",
+    "netskope": false,
+    "version": "2.0.0",
+    "minimum_version": "6.1.0",
+    "configuration": [
+        {
+            "label": "Tenant URL",
+            "key": "url",
+            "type": "text",
+            "default": "",
+            "mandatory": true,
+            "placeholder": "https://<identity_id>.id.cyberark.cloud",
+            "description": "Identity tenant URL of Palo Alto Networks IDIRA, for example https://<identity_id>.id.cyberark.cloud. To find the Identity ID, click the user name icon in the IDIRA portal, select About, and copy Identity > ID. Do not use the API base URL shown under Tenant details."
+        },
+        {
+            "label": "Username",
+            "key": "service_user",
+            "type": "text",
+            "default": "",
+            "mandatory": true,
+            "placeholder": "svc_netskope@cyberark.cloud.12345",
+            "description": "Login name of the Palo Alto Networks IDIRA service user, including the suffix, for example svc_netskope@cyberark.cloud.12345. The user must have 'Is OAuth confidential client' selected in Manage > Inventory > Identities > Users > Account > Status."
+        },
+        {
+            "label": "Password",
+            "key": "service_password",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "Password of the Palo Alto Networks IDIRA service user."
+        },
+        {
+            "label": "Pull Additional Attributes",
+            "key": "pull_additional_attributes",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "yes"
+                },
+                {
+                    "key": "No",
+                    "value": "no"
+                }
+            ],
+            "default": "no",
+            "mandatory": true,
+            "description": "Select 'Yes' to pull every additional attribute of the users from Setup > Settings > Additional attributes. Each attribute is added to the 'Users' entity as 'Attribute - <attribute name>' with its type, and can be mapped in the entity mapping."
+        }
+    ]
 }

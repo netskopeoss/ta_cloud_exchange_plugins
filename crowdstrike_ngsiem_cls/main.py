@@ -36,26 +36,32 @@ import json
 import time
 import traceback
 import uuid
-from datetime import datetime
-from typing import List
+from typing import List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 from netskope.common.utils import AlertsHelper
-from netskope.integrations.cls.plugin_base import PluginBase, ValidationResult
-
-from .utils.constant import (
-    CE_LOG_SOURCE,
-    CE_LOG_SOURCE_IDENTIFIER,
-    MODULE_NAME,
-    PLATFORM_NAME,
-    PLUGIN_VERSION,
+from netskope.integrations.cls.plugin_base import (
+    PluginBase,
+    PushResult,
+    ValidationResult,
 )
-from .utils.exception import (
+
+from .utils import constants as CONST
+from .utils.exceptions import (
     CrowdStrikeNGSIEMException,
+    CrowdStrikeNGSIEMRequestRejectedException,
     MappingValidationError,
 )
-from .utils.helper import CrowdStrikeNGSIEMPluginHelper
-from .utils.utilities import get_crowdstrike_ngsiem_mappings, split_into_size
+from .utils.helper import (
+    CrowdStrikeNGSIEMPluginHelper,
+    build_validation_record,
+    get_crowdstrike_ngsiem_mappings,
+    get_nested_field_value,
+    is_json_format,
+    is_soft_time_limit,
+    serialize_record,
+    split_into_size,
+)
 from .utils.validator import CrowdStrikeNGSIEMValidator
 
 
@@ -74,9 +80,9 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
             *args,
             **kwargs,
         )
-        self.plugin_name, self.plugin_version = self._get_plugin_info()
-        self.log_prefix = f"{MODULE_NAME} {self.plugin_name}"
         self.config_name = name
+        self.plugin_name, self.plugin_version = self._get_plugin_info()
+        self.log_prefix = f"{CONST.MODULE_NAME} {self.plugin_name}"
         if name:
             self.log_prefix = f"{self.log_prefix} [{name}]"
         self.crowdstrike_ngsiem_helper = CrowdStrikeNGSIEMPluginHelper(
@@ -85,6 +91,10 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
             plugin_name=self.plugin_name,
             plugin_version=self.plugin_version,
         )
+        # Records rejected (400/413) by a push that then failed with a
+        # retryable error: (data_type, subtype, records). They are reported
+        # in failed_data by the retried push and never sent again.
+        self._pending_rejected = None
 
     def _get_plugin_info(self) -> tuple:
         """Get plugin name and version from manifest.
@@ -93,85 +103,123 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
         """
         try:
             manifest_json = CrowdStrikeNGSIEMPlugin.metadata
-            plugin_name = manifest_json.get("name", PLATFORM_NAME)
-            plugin_version = manifest_json.get("version", PLUGIN_VERSION)
+            plugin_name = manifest_json.get("name", CONST.PLATFORM_NAME)
+            plugin_version = manifest_json.get("version", CONST.PLUGIN_VERSION)
             return plugin_name, plugin_version
         except Exception as exp:
             self.logger.error(
                 message=(
-                    f"{MODULE_NAME} {PLATFORM_NAME}: Error occurred while"
-                    f" getting plugin details. Error: {exp}"
+                    f"{CONST.MODULE_NAME} {CONST.PLATFORM_NAME}: "
+                    f"{CONST.PLUGIN_INFO_MESSAGE} Error: {exp}"
                 ),
                 details=str(traceback.format_exc()),
+                resolution=CONST.UNEXPECTED_ERROR_RESOLUTION,
             )
-        return PLATFORM_NAME, PLUGIN_VERSION
+        return CONST.PLATFORM_NAME, CONST.PLUGIN_VERSION
+
+    def _log_error(
+        self, message: str, resolution: str = None, details: str = None
+    ):
+        """Log an error with the log prefix and the current traceback.
+
+        Args:
+            message (str): Message.
+            resolution (str): Resolution, when the user can fix the cause.
+            details (str): Details; defaults to the current traceback.
+        """
+        log_kwargs = {
+            "message": CONST.LOG_MESSAGE_TEMPLATE.format(
+                self.log_prefix, message
+            ),
+            "details": (
+                details
+                if details is not None
+                else str(traceback.format_exc())
+            ),
+        }
+        if resolution:
+            log_kwargs["resolution"] = resolution
+        self.logger.error(**log_kwargs)
 
     @staticmethod
-    def get_subtype_mapping(mappings: dict, subtype: str):
-        """
-        Retrieve subtype mappings (mappings for subtypes of alerts/events)
+    def chunk_size() -> int:
+        """Tell Cloud Exchange how many logs to hand over at a time.
 
-        Args:
-            mappings (dict): Mapping JSON from which subtypes are to be
-            retrieved.
-            subtype (str): Subtype (e.g. DLP for alerts) for which the mapping
-            is to be fetched
+        Only a hint: push() splits by size and count. It must stay a static
+        method, as PluginBase.chunk_size is static.
 
         Returns:
-            Dict: Mapping JSON object
+            int: Logs per transform/push cycle.
         """
-        mappings = {k.lower(): v for k, v in mappings.items()}
-        if subtype.lower() in mappings:
-            return mappings[subtype.lower()]
-        else:
-            return mappings[subtype.upper()]
+        return CONST.CHUNK_SIZE
 
-    def map_json_data(self, mappings: dict, data: dict) -> dict:
-        """Filter the raw data and returns the filtered data.
+    # ------------------------------------------------------------------
+    # Transform
+    # ------------------------------------------------------------------
+    @staticmethod
+    def get_subtype_mapping(mappings: dict, subtype: str) -> Optional[list]:
+        """Return the field list of a subtype, case insensitively.
 
         Args:
-            mappings (dict): List of fields to be pushed
-            data (dict): Data to be mapped (retrieved from Netskope)
+            mappings (dict): Subtype keyed mapping of a data type.
+            subtype (str): Subtype (e.g. DLP for alerts).
 
         Returns:
-            dict: Mapped Dictionary.
+            Optional[list]: Field list, or None when the subtype is not in
+                the mapping.
         """
-        if mappings == [] or not data:
+        if not isinstance(mappings, dict) or not subtype:
+            return None
+        lowered = {
+            key.lower(): value
+            for key, value in mappings.items()
+            if isinstance(key, str)
+        }
+        return lowered.get(subtype.lower())
+
+    def map_json_data(self, mappings: list, data: dict) -> dict:
+        """Keep only the fields listed in the mapping.
+
+        Args:
+            mappings (list): Field names, dot notation allowed. An empty
+                list keeps every field.
+            data (dict): Data to be mapped (retrieved from Netskope).
+
+        Returns:
+            dict: Mapped dictionary; empty when no field matched.
+        """
+        if not mappings or not data:
             return data
 
         mapped_dict = {}
         for key in mappings:
             if key in data:
                 mapped_dict[key] = data[key]
-
+                continue
+            value, field_exist = get_nested_field_value(data, key)
+            if field_exist:
+                mapped_dict[key] = value
         return mapped_dict
 
-    def _filter_events(self, events: list) -> tuple:
-        """Filter the raw data and returns the filtered data.
+    @staticmethod
+    def _to_record(data) -> Optional[dict]:
+        """Return a record as a dict.
+
+        A record received as a JSON string is parsed.
 
         Args:
-            events (list): List of events.
+            data: Record.
 
         Returns:
-            tuple: skipped_logs_empty, skipped_logs_timestamp, data
+            Optional[dict]: The record, or None when it is empty or not a
+                JSON object.
         """
-        skipped_logs_timestamp = 0
-        skipped_logs_empty = 0
-        data = []
-        for event in events:
-            if event:
-                if event.get("timestamp"):
-                    data.append(event)
-                else:
-                    skipped_logs_timestamp += 1
-            else:
-                skipped_logs_empty += 1
-
-        return skipped_logs_empty, skipped_logs_timestamp, data
+        if isinstance(data, str) and data.strip():
+            data = json.loads(data)
+        return data if isinstance(data, dict) and data else None
 
     def transform(self, raw_data: List, data_type: str, subtype: str) -> List:
-        """Transform Netskope data (alerts and events)
-        into CrowdStrike NG SIEM Compatible data.
+        """Filter the raw data with the JSON mapping.
 
         Args:
             raw_data (List): Raw Data list pulled from tenant.
@@ -182,112 +230,88 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
             List: List of transformed logs.
 
         Different cases related mapping file:
-            1. If mapping file is not found or contains invalid JSON,
-            all the data will be ingested
-            2. If the file contains few valid fields, only that
-            fields will be considered for ingestion
-            3. Fields which are not in Netskope response,
-            but are present in mappings file will be ignored with logs.
+            1. If the mapping of the subtype is empty, all the data will
+            be ingested
+            2. If the mapping has a few valid fields, only those fields
+            will be considered for ingestion
+            3. Fields which are not in Netskope response, but are present
+            in the mapping will be ignored.
         """
-        if not self.configuration.get("transformData", True):
-            try:
-                (
-                    delimiter,
-                    cef_version,
-                    crowdstrike_ngsiem_mappings,
-                ) = get_crowdstrike_ngsiem_mappings(self.mappings, "json")
-            except KeyError as err:
-                err_msg = f"Error in {PLATFORM_NAME} mapping file."
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg} Error: {err}",
-                    details=traceback.format_exc(),
-                )
-                raise CrowdStrikeNGSIEMException(err_msg)
-            except MappingValidationError as err:
-                err_msg = (
-                    f"Validation error occurred for {PLATFORM_NAME}"
-                    " mapping file."
-                )
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg} Error: {err}",
-                    details=traceback.format_exc(),
-                )
-                raise CrowdStrikeNGSIEMException(err_msg)
-            except Exception as err:
-                err_msg = (
-                    "An error occurred while mapping data using "
-                    "given json mappings."
-                )
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg} Error: {err}",
-                    details=traceback.format_exc(),
-                )
-                raise CrowdStrikeNGSIEMException(err_msg)
-
-            try:
-                subtype_mapping = self.get_subtype_mapping(
-                    crowdstrike_ngsiem_mappings["json"][data_type], subtype
-                )
-            except Exception:
-                err_msg = (
-                    "Error occurred while retrieving subtype mappings "
-                    f"for datatype: {data_type} (subtype: {subtype})"
-                )
-                self.logger.error(
-                    message=(
-                        f"{self.log_prefix}: {err_msg} Transformation will"
-                        " be skipped."
-                    ),
-                    details=traceback.format_exc(),
-                )
-                raise CrowdStrikeNGSIEMException(err_msg)
-
-            transformed_data = []
-            (
-                skipped_logs_empty,
-                skipped_logs_timestamp,
-                data,
-            ) = self._filter_events(raw_data)
-
-            if not subtype_mapping:
-                if skipped_logs_empty + skipped_logs_timestamp > 0:
-                    self.logger.info(
-                        f"{self.log_prefix}: Plugin couldn't process "
-                        f"{skipped_logs_empty} record(s) because they "
-                        f"either had no data and {skipped_logs_timestamp}"
-                        " record(s) of raw data has no timestamp field. "
-                        "Therefore, the transformation and ingestion "
-                        "for those record(s) were skipped."
-                    )
-                return data
-
-            for item in data:
-                mapped_dict = self.map_json_data(subtype_mapping, item)
-                if mapped_dict:
-                    transformed_data.append(mapped_dict)
-                else:
-                    skipped_logs_empty += 1
-
-            if skipped_logs_empty + skipped_logs_timestamp > 0:
-                self.logger.info(
-                    f"{self.log_prefix}: Plugin couldn't process "
-                    f"{skipped_logs_empty} record(s) because they "
-                    "either had no data or contained invalid/missing "
-                    "fields according to the configured JSON mapping and "
-                    f"{skipped_logs_timestamp} record(s) of raw data has "
-                    "no timestamp field. Therefore, the transformation and"
-                    " ingestion for those record(s) were skipped."
-                )
-            return transformed_data
-        else:
-            err_msg = (
-                "The plugin only supports sharing raw JSON "
-                "logs. Please disable the 'Transform the raw logs' toggle in "
-                "the Basic plugin configuration."
+        if not raw_data:
+            return []
+        if not is_json_format(self.configuration):
+            self._log_error(
+                CONST.FORMAT_NOT_SUPPORTED_MESSAGE,
+                CONST.FORMAT_NOT_SUPPORTED_RESOLUTION,
+                details="",
             )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            raise CrowdStrikeNGSIEMException(err_msg)
+            raise CrowdStrikeNGSIEMException(
+                CONST.FORMAT_NOT_SUPPORTED_MESSAGE
+            )
+        try:
+            taxonomy = get_crowdstrike_ngsiem_mappings(self.mappings)
+        except MappingValidationError as err:
+            message = CONST.TRANSFORM_MAPPING_MESSAGE.format(
+                data_type=data_type, subtype=subtype
+            )
+            self._log_error(
+                f"{message} Error: {err}", CONST.TRANSFORM_MAPPING_RESOLUTION
+            )
+            raise CrowdStrikeNGSIEMException(message) from err
 
+        fields = self.get_subtype_mapping(taxonomy.get(data_type), subtype)
+        if fields is None:
+            message = CONST.TRANSFORM_MAPPING_MESSAGE.format(
+                data_type=data_type, subtype=subtype
+            )
+            self._log_error(
+                message,
+                CONST.TRANSFORM_SUBTYPE_MAPPING_RESOLUTION.format(
+                    data_type=data_type, subtype=subtype
+                ),
+                details="",
+            )
+            raise CrowdStrikeNGSIEMException(message)
+
+        transformed_data, skipped, error_logged = [], 0, False
+        for data in raw_data:
+            try:
+                record = self._to_record(data)
+                mapped_data = (
+                    self.map_json_data(fields, record) if record else None
+                )
+                if not mapped_data:
+                    skipped += 1
+                    continue
+                transformed_data.append(mapped_data)
+            except Exception as err:
+                if is_soft_time_limit(err):
+                    raise
+                skipped += 1
+                if not error_logged:
+                    # One error log per batch, not one per record.
+                    error_logged = True
+                    message = CONST.TRANSFORM_RECORD_MESSAGE.format(
+                        data_type=data_type, subtype=subtype
+                    )
+                    self._log_error(
+                        f"{message} Error: {err}",
+                        CONST.TRANSFORM_RECORD_RESOLUTION,
+                    )
+        if skipped:
+            self.logger.debug(
+                CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix,
+                    CONST.TRANSFORM_SKIPPED_MESSAGE.format(
+                        data_type=data_type, subtype=subtype, count=skipped
+                    ),
+                )
+            )
+        return transformed_data
+
+    # ------------------------------------------------------------------
+    # Push
+    # ------------------------------------------------------------------
     def get_tenant_name(self, source) -> str:
         """Get Tenant Name.
 
@@ -300,198 +324,462 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
         helper = AlertsHelper()
         return str(helper.get_tenant_cls(source).name)
 
+    @staticmethod
+    def _keep_unsent_records(transformed_data, split_result, chunk):
+        """Remove the sent records before the push is retried.
+
+        The records before ``chunk`` were sent, except the skipped ones;
+        those are put back, so the retried push skips them again and
+        reports them in failed_data. The rejected records are not put back:
+        they would be sent again, mixed with other records, so the caller
+        keeps them in ``_pending_rejected`` instead.
+
+        Args:
+            transformed_data (list): Records of the push, changed in place.
+            split_result (SplitResult): Result of split_into_size().
+            chunk (Chunk): Request that failed.
+        """
+        skipped = [
+            transformed_data[index]
+            for index in split_result.skipped_indexes
+            if index < chunk.start
+        ]
+        del transformed_data[: chunk.start]
+        transformed_data[:0] = skipped
+
+    def _log_success(
+        self, data_type: str, subtype: str, count: int, skipped: int = 0
+    ) -> str:
+        """Log how many logs were ingested and skipped.
+
+        Args:
+            data_type (str): Data type.
+            subtype (str): Subtype.
+            count (int): Logs ingested.
+            skipped (int): Logs skipped, which are not ingested.
+
+        Returns:
+            str: The message logged; empty when no log was ingested.
+        """
+        log_msg = ""
+        if count > 0:
+            log_msg = CONST.PUSH_SUCCESS_MESSAGE.format(
+                data_type=data_type,
+                subtype=subtype,
+                count=count,
+                platform=self.plugin_name,
+            )
+            if skipped:
+                log_msg += CONST.PUSH_SKIPPED_MESSAGE.format(
+                    count=skipped, platform=self.plugin_name
+                )
+            self.logger.info(
+                CONST.LOG_MESSAGE_TEMPLATE.format(self.log_prefix, log_msg)
+            )
+        return log_msg
+
+    def _raise_push_error(
+        self, err, transformed_data, data_type, subtype, total, skipped
+    ):
+        """Log a failed push and raise it, so Cloud Exchange retries it.
+
+        Args:
+            err (Exception): Error of the failed request.
+            transformed_data (list): Records left to send.
+            data_type (str): Data type.
+            subtype (str): Subtype.
+            total (int): Records sent before the failure.
+            skipped (int): Records skipped before the failure.
+
+        Raises:
+            CrowdStrikeNGSIEMException: Always.
+        """
+        # Log what was ingested before the failure, as the records that
+        # were sent are removed from the data to be retried.
+        self._log_success(data_type, subtype, total, skipped)
+        if isinstance(err, CrowdStrikeNGSIEMException):
+            message = CONST.PUSH_FAILED_MESSAGE.format(
+                data_type=data_type,
+                subtype=subtype,
+                platform=self.plugin_name,
+                count=len(transformed_data),
+            )
+        else:
+            message = CONST.PUSH_UNEXPECTED_MESSAGE.format(
+                data_type=data_type,
+                subtype=subtype,
+                platform=self.plugin_name,
+            )
+        self._log_error(f"{message} Error: {err}", CONST.PUSH_RESOLUTION)
+        raise CrowdStrikeNGSIEMException(message) from err
+
     def push(self, transformed_data: List, data_type: str, subtype: str):
         """Push the transformed_data to the 3rd party platform.
+
+        The logs are sent in requests of at most 5000 events and 5 MB. A
+        log larger than 1 MB is skipped and a request that is rejected
+        is skipped, both are reported in failed_data. When a request fails
+        for another reason, the logs already sent and the rejected ones
+        are removed from ``transformed_data`` and the error is raised, so
+        Cloud Exchange retries only the remaining logs. The rejected logs
+        are kept in ``_pending_rejected`` and reported in failed_data by
+        the retried push.
 
         Args:
             transformed_data (List): Transformed data.
             data_type (str): Data Type.
             subtype (str): Subtype.
+
+        Returns:
+            PushResult: Result of the push.
+
+        Raises:
+            CrowdStrikeNGSIEMException: When the data can not be sent.
         """
         uid = uuid.uuid1()
-        log_msg = f"{self.log_prefix}: [{data_type}] [{subtype}] -"
-
+        # Records rejected by the previous attempt of this push.
+        carried = []
+        pending, self._pending_rejected = self._pending_rejected, None
+        if pending and pending[:2] == (data_type, subtype):
+            carried = pending[2]
         self.logger.debug(
-            f"{log_msg} Received {len(transformed_data)} logs to "
-            f"push to {self.plugin_name}. UUID: {uid}"
+            CONST.LOG_MESSAGE_TEMPLATE.format(
+                self.log_prefix,
+                CONST.PUSH_START_MESSAGE.format(
+                    data_type=data_type,
+                    subtype=subtype,
+                    count=len(transformed_data or []),
+                    platform=self.plugin_name,
+                    uid=uid,
+                ),
+            )
+        )
+        url, token, log_source_identifier, _ = self._get_config_params(
+            self.configuration
+        )
+        log_fields = {CONST.TAG_LOG_SOURCE: CONST.CE_LOG_SOURCE}
+        if log_source_identifier:
+            log_fields[CONST.TAG_LOG_SOURCE_IDENTIFIER] = log_source_identifier
+        if data_type != CONST.DATA_TYPE_WEBTX:
+            log_fields[CONST.TAG_TENANT_NAME] = self.get_tenant_name(
+                self.source
+            )
+
+        split_result = split_into_size(
+            transformed_data or [], log_fields, data_type
+        )
+        if split_result.time_fallback:
+            self.logger.info(
+                CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix,
+                    CONST.TIME_FALLBACK_MESSAGE.format(
+                        data_type=data_type,
+                        subtype=subtype,
+                        count=split_result.time_fallback,
+                    ),
+                )
+            )
+        not_sent = split_result.not_sent + carried
+        if not split_result.chunks:
+            log_msg = CONST.PUSH_NO_DATA_MESSAGE.format(
+                data_type=data_type, subtype=subtype
+            )
+            if not_sent:
+                log_msg += CONST.PUSH_SKIPPED_MESSAGE.format(
+                    count=len(not_sent), platform=self.plugin_name
+                )
+            self.logger.info(
+                CONST.LOG_MESSAGE_TEMPLATE.format(self.log_prefix, log_msg)
+            )
+            return PushResult(
+                success=True, message=log_msg, failed_data=not_sent
+            )
+
+        headers = {
+            CONST.HEADER_AUTHORIZATION: f"Bearer {token}",
+            CONST.HEADER_CONTENT_TYPE: CONST.CONTENT_TYPE_JSON,
+        }
+        total, rejected = 0, []
+        for batch, chunk in enumerate(split_result.chunks, start=1):
+            batch_start = time.time()
+            try:
+                self.crowdstrike_ngsiem_helper.api_helper(
+                    url=url,
+                    method=CONST.HTTP_METHOD_POST,
+                    headers=dict(headers),
+                    data=CONST.RECORD_SEPARATOR.join(chunk.records).encode(
+                        CONST.ENCODING
+                    ),
+                    proxies=self.proxy,
+                    verify=self.ssl_validation,
+                    logger_msg=CONST.PUSH_BATCH_LOGGER_MESSAGE.format(
+                        count=len(chunk.records),
+                        data_type=data_type,
+                        subtype=subtype,
+                        batch=batch,
+                        platform=CONST.PLATFORM_NAME,
+                        uid=uid,
+                    ),
+                    show_data=False,
+                )
+            except CrowdStrikeNGSIEMRequestRejectedException:
+                # The content of this request was refused; the helper
+                # logged it. The other requests are still sent and its
+                # records are reported in failed_data.
+                rejected.extend(transformed_data[i] for i in chunk.indexes)
+                self._log_error(
+                    CONST.PUSH_REJECTED_MESSAGE.format(
+                        count=len(chunk.records),
+                        data_type=data_type,
+                        subtype=subtype,
+                        batch=batch,
+                        platform=self.plugin_name,
+                    ),
+                    CONST.REJECTED_RESOLUTION,
+                    details="",
+                )
+                continue
+            except Exception as err:
+                self._keep_unsent_records(transformed_data, split_result, chunk)
+                self._pending_rejected = (data_type, subtype, rejected)
+                if is_soft_time_limit(err):
+                    raise
+                self._raise_push_error(
+                    err,
+                    transformed_data,
+                    data_type,
+                    subtype,
+                    total,
+                    len(split_result.not_sent),
+                )
+            total += len(chunk.records)
+            size = round(sum(len(r) for r in chunk.records) / 1000, 2)
+            self.logger.debug(
+                CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix,
+                    f"[{data_type}] [{subtype}] - Ingested "
+                    f"{len(chunk.records)} log(s) of size {size} KB in "
+                    f"batch {batch} in "
+                    f"{round(time.time() - batch_start, 2)} seconds. "
+                    f"UUID: {uid}",
+                )
+            )
+            self.logger.debug(
+                CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix,
+                    CONST.PUSH_BATCH_MESSAGE.format(
+                        data_type=data_type,
+                        subtype=subtype,
+                        count=len(chunk.records),
+                        batch=batch,
+                        platform=self.plugin_name,
+                        total=total,
+                        uid=uid,
+                    ),
+                )
+            )
+        if rejected and not total:
+            # A rejection is permanent for this content, so it is reported
+            # in failed_data instead of raising: Cloud Exchange would
+            # resend the same payload and get the same answer.
+            self._log_error(
+                CONST.PUSH_ALL_REJECTED_MESSAGE.format(
+                    data_type=data_type,
+                    subtype=subtype,
+                    platform=self.plugin_name,
+                ),
+                CONST.REJECTED_RESOLUTION,
+                details="",
+            )
+
+        # Cloud Exchange subtracts the failed records from the ingested
+        # count. The oversized, unserializable and rejected records are not
+        # retried.
+        failed_data = not_sent + rejected
+        message = self._log_success(
+            data_type, subtype, total, len(failed_data)
+        )
+        return PushResult(
+            success=True, message=message, failed_data=failed_data
         )
 
-        url = self.configuration.get("api_url", "").strip("/").strip()
-        log_source_identifier = self.configuration.get(
-            "log_source_identifier", CE_LOG_SOURCE_IDENTIFIER
-        ).strip()
-        tenant_name = None
-        if data_type != "webtx":
-            tenant_name = self.get_tenant_name(self.source)
-        log_fields = {
-            "#ce_log_source": CE_LOG_SOURCE,
-            "#ce_log_source_identifier": log_source_identifier,
-        }
-        if tenant_name:
-            log_fields["#ce_tenant_name"] = tenant_name
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
+    def _get_config_params(self, configuration: dict) -> Tuple:
+        """Get the configuration parameters.
 
-        try:
-            self.data_length = len(transformed_data)
-            self.data_type = data_type
-            self.subtype = subtype
-            headers = {
-                "Authorization": f"Bearer {self.configuration.get('token')}",
-                "Content-Type": "application/json",
-            }
-            self.logger.debug(
-                f"{log_msg} Initiating the ingestion of "
-                f"{len(transformed_data)} log(s) to {PLATFORM_NAME}."
-                f" UUID: {uid}"
+        Text values are stripped; the URL has no trailing slash.
+
+        Args:
+            configuration (dict): Plugin configuration.
+
+        Returns:
+            Tuple: API URL, API Token, Log Source Identifier and whether
+                the JSON format is selected.
+        """
+
+        def _strip(value):
+            """Strip a string value; other values are kept."""
+            return value.strip() if isinstance(value, str) else value
+
+        api_url = _strip(configuration.get(CONST.CONFIG_API_URL, ""))
+        if isinstance(api_url, str):
+            api_url = api_url.rstrip("/")
+        return (
+            api_url,
+            configuration.get(CONST.CONFIG_TOKEN, ""),
+            _strip(configuration.get(CONST.CONFIG_LOG_SOURCE_IDENTIFIER, "")),
+            is_json_format(configuration),
+        )
+
+    def _validate_configuration_parameters(
+        self,
+        field_name: str,
+        field_value: Union[str, list, bool, int],
+        is_required: bool = True,
+        is_url: bool = False,
+    ) -> Union[ValidationResult, None]:
+        """Validate a text configuration field.
+
+        Args:
+            field_name (str): Label of the field.
+            field_value: Value of the field.
+            is_required (bool): Whether the field is required.
+            is_url (bool): Whether the value must be a HEC URL.
+
+        Returns:
+            ValidationResult on failure, None on success.
+        """
+        err_msg, resolution = None, None
+        # Only the emptiness is checked on the stripped value; the value
+        # itself is used as it is, so a secret is never modified.
+        is_empty = not field_value or (
+            isinstance(field_value, str) and not field_value.strip()
+        )
+        if is_required and is_empty:
+            err_msg = CONST.REQUIRED_FIELD_MESSAGE.format(field=field_name)
+            resolution = CONST.REQUIRED_FIELD_RESOLUTION.format(
+                field=field_name
             )
-
-            count = 0
-            if transformed_data:
-                start = time.time()
-                batch = 1
-                for chunk in split_into_size(transformed_data, log_fields):
-                    chunk_size = len(chunk)
-                    payload_str = "\n".join(chunk)
-                    batch_start = time.time()
-                    size = round(len(payload_str) / 1000, 2)
-                    self.crowdstrike_ngsiem_helper.api_helper(
-                        url=url,
-                        method="POST",
-                        headers=headers,
-                        data=payload_str,
-                        proxies=self.proxy,
-                        verify=True,
-                        logger_msg=(
-                            f"ingesting {len(chunk)} log(s) of "
-                            f'datatype "{data_type}" and subtype '
-                            f'"{subtype}" in batch {batch} into '
-                            f'{PLATFORM_NAME} having UUID "{uid}"'
-                        ),
-                        show_data=False,
-                    )
-                    batch_end = time.time()
-                    count += chunk_size
-                    time_taken = round(batch_end - batch_start, 2)
-
-                    self.logger.debug(
-                        f"{log_msg} Successfully ingested {chunk_size} "
-                        f"log(s) of size {size} KB in batch {batch} "
-                        f"having UUID {uid} to {PLATFORM_NAME}. Time "
-                        f"taken to ingest {chunk_size} log(s) is "
-                        f"{time_taken} seconds."
-                    )
-                    self.logger.info(
-                        f"{log_msg} Successfully ingested {chunk_size} "
-                        f"log(s) in batch {batch}. Total log(s) pushed: "
-                        f"{count}. UUID: {uid}"
-                    )
-                    batch += 1
-                end = time.time()
-                self.logger.info(
-                    f"{log_msg} Successfully ingested {count} log(s) "
-                    f"to {PLATFORM_NAME}. Time taken to ingest {count}"
-                    f" log(s) is {round(end - start, 2)} seconds."
-                )
-
-            else:
-                self.logger.info(
-                    f"{log_msg} Received empty transformed data hence"
-                    f" the record(s) were skipped. UUID: {uid}."
-                )
-        except CrowdStrikeNGSIEMException as err:
-            raise err
-        except Exception as err:
-            # Raise this exception from here so that it does not update
-            # the checkpoint, as this means data ingestion is failed
-            # even after a few retries.
-            err_msg = (
-                f"Could not ingest data into {self.plugin_name}. UUID: {uid}."
+        elif field_value and not isinstance(field_value, str):
+            err_msg = CONST.INVALID_FIELD_MESSAGE.format(field=field_name)
+            resolution = CONST.INVALID_FIELD_RESOLUTION.format(
+                field=field_name
             )
+        elif is_url and not CrowdStrikeNGSIEMValidator.validate_url(
+            field_value
+        ):
+            err_msg = CONST.INVALID_URL_MESSAGE.format(field=field_name)
+            resolution = CONST.INVALID_URL_RESOLUTION
+        if err_msg:
             self.logger.error(
-                message=f"{self.log_prefix}: {err_msg} Error: {err}",
-                details=traceback.format_exc(),
+                message=CONST.VALIDATION_LOG_TEMPLATE.format(
+                    self.log_prefix, CONST.VALIDATION_ERROR_MESSAGE, err_msg
+                ),
+                resolution=resolution,
             )
-            raise CrowdStrikeNGSIEMException(err_msg)
+            return ValidationResult(success=False, message=err_msg)
+        return None
+
+    def validate_mappings(self) -> ValidationResult:
+        """Validate the mapping file.
+
+        Returns:
+            ValidationResult: Result of the validation.
+        """
+        validator = CrowdStrikeNGSIEMValidator(self.logger, self.log_prefix)
+        mappings = self.mappings or {}
+        try:
+            # Stored mapping files hold the mapping as a "jsonData" string;
+            # the parsed mapping is also accepted.
+            if CONST.MAPPING_JSON_DATA in mappings:
+                mappings = json.loads(mappings[CONST.MAPPING_JSON_DATA])
+            if not mappings or not isinstance(mappings, dict):
+                raise ValueError(CONST.MAPPING_INVALID_JSON_MESSAGE)
+        except (TypeError, ValueError):
+            self._log_error(
+                CONST.MAPPING_INVALID_JSON_MESSAGE,
+                CONST.MAPPING_INVALID_JSON_RESOLUTION,
+            )
+            return ValidationResult(
+                success=False, message=CONST.MAPPING_INVALID_JSON_MESSAGE
+            )
+        if not validator.validate_mappings(mappings):
+            return ValidationResult(
+                success=False,
+                message=CONST.MAPPING_INVALID_MESSAGE.format(
+                    platform=CONST.PLATFORM_NAME, error=validator.error
+                ),
+            )
+        return ValidationResult(
+            success=True, message=CONST.MAPPING_VALIDATION_SUCCESS
+        )
 
     def validate_auth(
         self, url: str, token: str, log_source_identifier: str
-    ) -> ValidationResult:
-        """Validate credentials of CrowdStrike Next-Gen SIEM plugin.
+    ) -> Union[ValidationResult, None]:
+        """Send one informative event to verify the API URL and API Token.
+
+        Next-Gen SIEM has no endpoint to check the credentials, so a
+        validation event is ingested.
 
         Args:
             url (str): API URL.
             token (str): API Token.
-            log_source_identifier(str): Log source identifier.
+            log_source_identifier (str): Log source identifier.
 
         Returns:
-            ValidationResult: Validation Result with success flag and message.
+            ValidationResult on failure, None on success.
         """
-        curr_timestamp = int(datetime.now().timestamp())
-        payload = {
-            "event": {
-                "timestamp": curr_timestamp,
-                "message": (
-                    "Validate API call for Crowdstrike Next-Gen SIEM"
-                    " plugin on Netskope Cloud Exchange."
-                ),
-            },
-            "timestamp": curr_timestamp,
-            "fields": {
-                "#ce_log_source": CE_LOG_SOURCE,
-                "#ce_log_source_identifier": log_source_identifier,
-            },
-        }
-
+        payload = build_validation_record(
+            log_source_identifier, self.config_name, self.plugin_version
+        )
         headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
+            CONST.HEADER_AUTHORIZATION: f"Bearer {token}",
+            CONST.HEADER_CONTENT_TYPE: CONST.CONTENT_TYPE_JSON,
         }
-
+        self.logger.info(
+            CONST.LOG_MESSAGE_TEMPLATE.format(
+                self.log_prefix,
+                CONST.VALIDATION_SENDING_MESSAGE.format(
+                    host=urlparse(url).netloc
+                ),
+            )
+        )
         try:
             self.crowdstrike_ngsiem_helper.api_helper(
                 url=url,
-                method="POST",
+                method=CONST.HTTP_METHOD_POST,
                 headers=headers,
-                data=json.dumps(payload),
+                data=serialize_record(payload).encode(CONST.ENCODING),
                 proxies=self.proxy,
-                logger_msg="validating authentication parameters",
+                verify=self.ssl_validation,
+                logger_msg=CONST.VALIDATION_LOGGER_MESSAGE,
                 is_validation=True,
             )
-            log_msg = (
-                f"Validation successful for {MODULE_NAME} "
-                f"{PLATFORM_NAME} plugin."
-            )
-            self.logger.debug(f"{self.log_prefix}: {log_msg}")
-            return ValidationResult(
-                success=True,
-                message=log_msg,
-            )
         except CrowdStrikeNGSIEMException as exp:
+            # Already logged by the helper, with its resolution.
             return ValidationResult(success=False, message=str(exp))
         except Exception as exp:
+            if is_soft_time_limit(exp):
+                raise
             err_msg = "Unexpected validation error occurred."
-            self.logger.error(
-                message=f"{self.log_prefix}: {err_msg} Error: {exp}",
-                details=traceback.format_exc(),
+            self._log_error(
+                f"{err_msg} Error: {exp}", CONST.UNEXPECTED_ERROR_RESOLUTION
             )
             return ValidationResult(
                 success=False,
                 message=f"{err_msg} Check logs for more details.",
             )
-
-    def _validate_url(self, url: str) -> bool:
-        """Validate the URL using parsing.
-
-        Args:
-            url (str): Given URL.
-
-        Returns:
-            bool: True or False { Valid or not Valid URL }.
-        """
-        parsed = urlparse(url)
-        return parsed.scheme.strip() != "" and parsed.netloc.strip() != ""
+        return None
 
     def validate(self, configuration: dict) -> ValidationResult:
         """Validate the configuration parameters.
+
+        Validation order: the format (JSON only), API URL, API Token, Log
+        Source Identifier, the mapping, and last the authentication
+        parameters, by sending one validation event.
 
         Args:
             configuration (dict): Configuration parameters dictionary.
@@ -499,102 +787,60 @@ class CrowdStrikeNGSIEMPlugin(PluginBase):
         Returns:
             ValidationResult: Validation Result with success flag and message.
         """
-        crowdstrike_ngsiem_validator = CrowdStrikeNGSIEMValidator(
-            self.logger, self.log_prefix
+        url, token, log_source_identifier, is_json = self._get_config_params(
+            configuration
         )
-        url = configuration.get("api_url", "").strip().rstrip("/")
-        validation_err_msg = "Validation error occurred,"
 
-        if configuration.get("transformData", True):
-            log_msg = (
-                "The plugin only supports sharing raw JSON logs. "
-                "Please disable the 'Transform the raw logs' toggle to save "
-                "the configuration."
-            )
-            self.logger.error(f"{self.log_prefix}: {log_msg}")
-            return ValidationResult(
-                success=False,
-                message=log_msg,
-            )
-        # Validate URL
-        if not url:
-            err_msg = "API URL is a required configuration parameter."
+        if not is_json:
             self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
+                message=CONST.VALIDATION_LOG_TEMPLATE.format(
+                    self.log_prefix,
+                    CONST.VALIDATION_ERROR_MESSAGE,
+                    CONST.FORMAT_NOT_SUPPORTED_MESSAGE,
+                ),
+                resolution=CONST.FORMAT_NOT_SUPPORTED_RESOLUTION,
             )
             return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-        elif not isinstance(url, str) or not self._validate_url(url):
-            err_msg = (
-                "Invalid API URL value provided in configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate token
-        token = configuration.get("token")
-        if not token:
-            log_msg = "API Token is an required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {log_msg}"
-            )
-            return ValidationResult(success=False, message=log_msg)
-        elif not isinstance(token, str):
-            err_msg = (
-                "Invalid API Token provided in configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate Log Source Identifier
-        log_source_identifier = configuration.get(
-            "log_source_identifier", ""
-        ).strip()
-        if not log_source_identifier:
-            err_msg = (
-                "Log Source Identifier is a required configuration parameter."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
-            )
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-        elif not isinstance(log_source_identifier, str):
-            err_msg = (
-                "Invalid Log Source Identifier value provided"
-                " in configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate mappings
-        mappings = self.mappings.get("jsonData", None)
-        mappings = json.loads(mappings)
-        if not isinstance(
-            mappings, dict
-        ) or not crowdstrike_ngsiem_validator.validate_mappings(mappings):
-            err_msg = (
-                f"Invalid {PLATFORM_NAME} attribute mapping found in "
-                "the configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: {validation_err_msg} {err_msg}"
-            )
-            return ValidationResult(
-                success=False,
-                message=err_msg,
+                success=False, message=CONST.FORMAT_NOT_SUPPORTED_MESSAGE
             )
 
-        return self.validate_auth(
-            url=url, token=token, log_source_identifier=log_source_identifier
+        for label, value, is_required, is_url in (
+            (CONST.LABEL_API_URL, url, True, True),
+            (CONST.LABEL_TOKEN, token, True, False),
+            (
+                CONST.LABEL_LOG_SOURCE_IDENTIFIER,
+                log_source_identifier,
+                False,
+                False,
+            ),
+        ):
+            result = self._validate_configuration_parameters(
+                field_name=label,
+                field_value=value,
+                is_required=is_required,
+                is_url=is_url,
+            )
+            if result:
+                return result
+
+        if not CrowdStrikeNGSIEMValidator.is_known_host(url):
+            self.logger.info(
+                CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix, CONST.UNKNOWN_HOST_WARNING
+                )
+            )
+
+        mappings_validation_result = self.validate_mappings()
+        if not mappings_validation_result.success:
+            return mappings_validation_result
+
+        auth_result = self.validate_auth(url, token, log_source_identifier)
+        if auth_result:
+            return auth_result
+
+        self.logger.info(
+            CONST.LOG_MESSAGE_TEMPLATE.format(
+                self.log_prefix, CONST.VALIDATION_SUCCESS_LOG
+            )
         )
+        return ValidationResult(success=True, message=CONST.VALIDATION_SUCCESS)

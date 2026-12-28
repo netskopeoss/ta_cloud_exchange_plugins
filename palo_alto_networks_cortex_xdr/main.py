@@ -32,23 +32,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 CTE Palo Alto Networks Cortex XDR plugin's main file which contains
 the implementation of all the plugin's methods.
 """
-import datetime
-import hashlib
-import ipaddress
-import json
-import os
-import re
-import secrets
-import string
-import traceback
-from typing import Dict, List, Tuple
 
+import traceback
+from datetime import datetime, timedelta
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlparse
-from netskope.integrations.cte.models import (
-    Indicator,
-    IndicatorType,
-    SeverityType,
-)
+
+from netskope.integrations.cte.models import Indicator, IndicatorType
 from netskope.integrations.cte.models.business_rule import (
     Action,
     ActionWithoutParams,
@@ -62,1299 +52,1885 @@ from netskope.integrations.cte.plugin_base import (
 from netskope.integrations.cte.utils import TagUtils
 from pydantic import ValidationError
 
-from .utils.palo_alto_networks_cortex_xdr_constants import (
-    CORTEX_TO_CE_SEVERITY_MAPPING,
-    DEFAULT_BATCH_SIZE,
-    INTERNAL_SEVERITY_TO_CORTEX,
-    MAX_INDICATOR_THRESHOLD,
+from .utils.case_parser import (
+    SKIP_EMPTY,
+    SKIP_INVALID,
+    SKIP_UNSUPPORTED,
+    as_list,
+    build_case_filters,
+    build_case_tag_names,
+    build_comment,
+    build_file_tag_names,
+    build_push_row,
+    case_matches_status,
+    chunk_list,
+    get_valid_url,
+    is_malicious_file,
+    iter_artifact_rows,
+    now_epoch_ms,
+    epoch_ms,
+    format_epoch_ms,
+    read_artifact_values,
+    unique_values,
+)
+from .utils.constants import (
+    ACTION_CONFIGURATION,
+    CASE_GONE_STATUS_CODE,
+    AUTH_METHODS,
+    CASE_ARTIFACTS_ENDPOINT,
+    CASE_DOMAINS,
+    CASE_SEARCH_ENDPOINT,
+    CASE_STATUSES,
+    CASE_TIME_FIELD,
+    CHECKPOINT_KEY,
+    CONFIGURATION,
+    CREATE_IOCS_ACTION,
+    CREATE_IOCS_LABEL,
+    DELETE_BATCH_SIZE,
+    FALLBACK_TAGS,
+    INVALID_BASE_URL_MSG,
+    INVALID_CHOICE_MSG,
+    INVALID_RANGE_MSG,
+    INVALID_VALUE_MSG,
+    IOC_DELETE_ENDPOINT,
+    IOC_INSERT_ENDPOINT,
+    LEGACY_CHECKPOINT_KEY,
+    MAX_DAYS,
+    MAX_FAILED_CASE_IDS_LOGGED,
+    MAX_TAG_LENGTH,
+    MIN_DAYS,
     MODULE_NAME,
+    MS_PER_DAY,
     PLATFORM_NAME,
-    PLUGIN_CHECKPOINT,
+    PULL_COUNT_LABELS,
     PLUGIN_NAME,
     PLUGIN_VERSION,
+    PULL_PAGE_SIZE,
+    PUSH_BATCH_SIZE,
+    REMOVED_THREAT_DATA_TYPES,
+    REQUIRED_FIELD_MSG,
+    RETRACTION,
+    SEVERITIES,
+    SEVERITY_FILTER_VALUES,
+    SORT_ORDER_ASC,
+    SUB_CHECKPOINT_FIELD,
+    TAG_COLOR,
+    THREAT_DATA_TYPES,
+    VALIDATION_ERROR_PREFIX,
+    YES_NO_CHOICES,
 )
-from .utils.palo_alto_networks_cortex_xdr_helper import (
-    PaloAltoCortexNetworksXDRPluginException,
-    PaloAltoCortexNetworksXDRPluginHelper,
+from .utils.helper import (
+    get_model_fields,
+    PaloAltoNetworksCortexXDRPluginException,
+    PaloAltoNetworksCortexXDRPluginHelper,
 )
+
+# Pulled value kinds to CE indicator types. A network row (IP or DOMAIN)
+# is read for both network_remote_ip and network_domain. IPs and CIDRs
+# from either field give ipv4, ipv4_cidr, ipv6 or ipv6_cidr; domains of
+# the domain field give domain. Any other value is pulled as url.
+# None means the running CE has no such type (the CIDR types came in CE
+# 7.0.0): the value is then pulled as URL with the FALLBACK_TAGS tag.
+KIND_TO_INDICATOR_TYPE = {
+    "sha256": IndicatorType.SHA256,
+    "ipv4": getattr(IndicatorType, "IPV4", IndicatorType.URL),
+    "ipv4_cidr": getattr(IndicatorType, "IPV4_CIDR", None),
+    "ipv6": getattr(IndicatorType, "IPV6", IndicatorType.URL),
+    "ipv6_cidr": getattr(IndicatorType, "IPV6_CIDR", None),
+    "domain": getattr(IndicatorType, "DOMAIN", IndicatorType.URL),
+    "url": IndicatorType.URL,
+}
+FALLBACK_INDICATOR_TYPE = IndicatorType.URL
+# Indicator types this version can pull. Used to scope pull retraction.
+PULLABLE_INDICATOR_TYPES = tuple(
+    dict.fromkeys(
+        indicator_type or FALLBACK_INDICATOR_TYPE
+        for indicator_type in KIND_TO_INDICATOR_TYPE.values()
+    )
+)
+
+
+def _build_push_type_map() -> dict:
+    """Map CE indicator types to Cortex IOC type names (push).
+
+    Types that the running CE does not define are left out, so an
+    older CE never maps them onto the URL type by mistake.
+
+    Returns:
+        dict: CE indicator type to Cortex IOC type name.
+    """
+    push_map = {
+        IndicatorType.SHA256: "HASH",
+        IndicatorType.MD5: "HASH",
+        IndicatorType.URL: "URL",
+    }
+    for type_name, cortex_type in (
+        ("IPV4", "IP"),
+        ("DOMAIN", "DOMAIN_NAME"),
+        ("FQDN", "DOMAIN_NAME"),
+        ("HOSTNAME", "DOMAIN_NAME"),
+    ):
+        indicator_type = getattr(IndicatorType, type_name, None)
+        if indicator_type is not None:
+            push_map[indicator_type] = cortex_type
+    return push_map
+
+
+# CE indicator type to Cortex IOC type (push). Type names are case
+# sensitive: Cortex drops an unknown name without any error.
+INDICATOR_TO_CORTEX_TYPE = _build_push_type_map()
 
 
 class PaloAltoNetworksCortexXDRPlugin(PluginBase):
-    """PaloAltoNetworksCortexXDRPlugin class having implementation all
-    plugin's methods."""
+    """Palo Alto Networks Cortex XDR CTE plugin."""
 
     def __init__(self, name, *args, **kwargs):
-        """PaloAltoCortexXDR plugin initializer.
+        """Initialize the plugin.
 
         Args:
             name (str): Plugin configuration name.
         """
-        super().__init__(
-            name,
-            *args,
-            **kwargs,
-        )
+        super().__init__(name, *args, **kwargs)
         self.plugin_name, self.plugin_version = self._get_plugin_info()
         self.log_prefix = f"{MODULE_NAME} {self.plugin_name}"
+        self.config_name = name
         if name:
             self.log_prefix = f"{self.log_prefix} [{name}]"
-        self.palo_alto_cortex_helper = PaloAltoCortexNetworksXDRPluginHelper(
+        self.cortex_helper = PaloAltoNetworksCortexXDRPluginHelper(
             logger=self.logger,
             log_prefix=self.log_prefix,
             plugin_name=self.plugin_name,
             plugin_version=self.plugin_version,
         )
+        self._tag_utils = None
+        self._known_tags = set()
+        self._skipped_tags = set()
 
-    def _get_plugin_info(self) -> Tuple:
-        """Get plugin name and version from manifest.
+    def _get_plugin_info(self) -> Tuple[str, str]:
+        """Get the plugin name and version from the manifest.
 
         Returns:
-            tuple: Tuple of plugin's name and version fetched from manifest.
+            Tuple[str, str]: Plugin name and version.
         """
         try:
-            file_path = os.path.join(
-                str(os.path.dirname(os.path.abspath(__file__))),
-                "manifest.json",
-            )
-            with open(file_path, "r") as manifest:
-                manifest_json = json.load(manifest)
-                plugin_name = manifest_json.get("name", PLUGIN_NAME)
-                plugin_version = manifest_json.get("version", PLUGIN_VERSION)
-                return plugin_name, plugin_version
+            manifest_json = PaloAltoNetworksCortexXDRPlugin.metadata
+            plugin_name = manifest_json.get("name", PLUGIN_NAME)
+            plugin_version = manifest_json.get("version", PLUGIN_VERSION)
+            return plugin_name, plugin_version
         except Exception as exp:
             self.logger.error(
                 message=(
-                    f"{MODULE_NAME} {PLUGIN_NAME}: Error occurred while"
-                    f" getting plugin details. Error: {exp}"
+                    f"{MODULE_NAME} {PLUGIN_NAME}: Unexpected error occurred"
+                    f" while reading plugin details. Error: {exp}"
                 ),
                 details=str(traceback.format_exc()),
             )
-        return (PLUGIN_NAME, PLUGIN_VERSION)
+        return PLUGIN_NAME, PLUGIN_VERSION
 
-    def _create_tags(self, tags: List) -> tuple:
-        """Create Tags.
-
-        Args:
-            tags (List): Tags list from API Response.
+    def _get_storage(self) -> Dict:
+        """Get the plugin storage.
 
         Returns:
-            tuple: Tuple of created tags and skipped tags.
+            Dict: Storage dictionary.
         """
-        tag_utils = TagUtils()
-        created_tags, skipped_tags = set(), set()
+        return self.storage if self.storage is not None else {}
 
-        for tag in tags:
-            tag_name = tag.strip()
-            try:
-                if not tag_utils.exists(tag_name):
-                    tag_utils.create_tag(TagIn(name=tag_name, color="#ED3347"))
-                created_tags.add(tag_name)
-            except ValueError:
-                skipped_tags.add(tag_name)
-            except Exception as exp:
-                self.logger.error(
-                    message=(
-                        "{}: Unexpected error occurred"
-                        " while creating tag {}. Error: {}".format(
-                            self.log_prefix_with_name, tag_name, exp
-                        )
-                    ),
-                    details=str(traceback.format_exc()),
-                )
-                skipped_tags.add(tag_name)
+    def _set_retraction_prefix(self):
+        """Add the [Retraction] marker to the log prefix."""
+        if RETRACTION not in self.log_prefix:
+            self.log_prefix = f"{self.log_prefix} [{RETRACTION}]"
+        self.cortex_helper.log_prefix = self.log_prefix
 
-        return list(created_tags), list(skipped_tags)
-
-    def _get_epoch_time(self, date: datetime.datetime) -> int:
-        """Get epoch timestamp from datetime.
+    @staticmethod
+    def _is_yes(value) -> bool:
+        """Check a Yes/No choice value, ignoring case.
 
         Args:
-            date (datetime.datetime): datetime object.
+            value: Choice value.
 
         Returns:
-            int: Epoch timestamp.
+            bool: True for "yes".
         """
-        return int(date.strftime(r"%s")) * 1000
+        return str(value or "").strip().lower() == "yes"
 
-    def _extract_iocs_from_events(
-        self,
-        alert: Dict,
-        threat_data_type: List,
-        ioc_counts: Dict,
-        page_ioc_counts: Dict,
-        storage: Dict,
-    ):
-        """Extract the indicators from the events.
+    @staticmethod
+    def _to_int(value) -> Optional[int]:
+        """Convert a value to int, or None when it is not a number.
 
         Args:
-            alert (Dict): Alert received from API.
-            threat_data_type (List): Type of threat data to pull
-            ioc_counts (Dict): Dictionary containing total indicators count.
-            page_ioc_counts (Dict): Dictionary containing page indicators
-              count.
-            storage (Dict): Storage dictionary.
+            value: Value.
 
         Returns:
-            tuple: indicators, storage, ioc_counts, page_ioc_counts, skip_count
+            Optional[int]: Integer value or None.
         """
-        enable_tagging = self.configuration.get("enable_tagging", "yes")
-        indicators = []
-        events = alert.get("events", [])
-        skip_count = 0
-        tags = alert.get("tags", []) + alert.get("original_tags", [])
-        tags = set(tags) if tags else []
-        extracted_tags, skipped_tags = [], []
-        # Create tags
-        if enable_tagging == "yes":
-            extracted_tags, skipped_tags = self._create_tags(tags)
-        # Map the severity
-        ioc_severity = CORTEX_TO_CE_SEVERITY_MAPPING.get(
-            alert.get("severity", SeverityType.UNKNOWN).lower(),
-            SeverityType.UNKNOWN,
-        )
+        if isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
 
-        # Extract the important fields in comments.
-        ioc_comment = (
-            "Description: "
-            f"{alert.get('description', f'IOC from {PLATFORM_NAME}')},"
-            f" Host Name: {alert.get('host_name')}, Matching Status: "
-            f"{alert.get('matching_status')}, Source: "
-            f"{alert.get('source')}, Resolution Status: "
-            f"{alert.get('resolution_status')}"
-        )
-        for event in events:
-            try:
-                # Extract timestamp.
-                timestamp = int(event.get("event_timestamp")) // 1000
-                converted_timestamp = datetime.datetime.fromtimestamp(
-                    timestamp
-                )
-                last_event_timestamp = event.get(
-                    "event_timestamp",
-                    self._get_epoch_time(datetime.datetime.now()),
-                )
-                if (
-                    event.get("actor_process_image_sha256") is not None
-                    and "sha256" in threat_data_type
-                ):
-                    indicators.append(
-                        Indicator(
-                            value=event.get("actor_process_image_sha256"),
-                            type=IndicatorType.SHA256,
-                            comments=ioc_comment,
-                            severity=ioc_severity,
-                            lastSeen=converted_timestamp,
-                            firstSeen=converted_timestamp,
-                            tags=extracted_tags,
-                        )
-                    )
-                    page_ioc_counts["sha256"] += 1
-                    ioc_counts["sha256"] += 1
-
-                    # Break the execution if the Threshold is reached.
-                    if sum(ioc_counts.values()) >= MAX_INDICATOR_THRESHOLD:
-                        event_timestamp = (
-                            last_event_timestamp
-                            if last_event_timestamp
-                            else self._get_epoch_time(datetime.datetime.now())
-                        )
-                        # Store the last event timestamp in the storage.
-                        storage[PLUGIN_CHECKPOINT] = event_timestamp
-                        self.logger.debug(
-                            f"{self.log_prefix}: Maximum limit "
-                            f"of {MAX_INDICATOR_THRESHOLD} "
-                            f"indicators reached while "
-                            f"fetching indicators from "
-                            f"{PLATFORM_NAME} for a sync "
-                            "interval hence storing checkpoint"
-                            f" {event_timestamp} for next "
-                            "sync interval."
-                        )
-                        return (
-                            indicators,
-                            storage,
-                            ioc_counts,
-                            page_ioc_counts,
-                            skip_count,
-                            skipped_tags,
-                        )
-                if (
-                    event.get("actor_process_image_md5") is not None
-                    and "md5" in threat_data_type
-                ):
-                    indicators.append(
-                        Indicator(
-                            value=event.get("actor_process_image_md5"),
-                            type=IndicatorType.MD5,
-                            severity=ioc_severity,
-                            comments=ioc_comment,
-                            lastSeen=converted_timestamp,
-                            firstSeen=converted_timestamp,
-                            tags=extracted_tags,
-                        )
-                    )
-                    page_ioc_counts["md5"] += 1
-                    ioc_counts["md5"] += 1
-
-                    # Break the execution if the Threshold is reached.
-                    if sum(ioc_counts.values()) >= MAX_INDICATOR_THRESHOLD:
-                        event_timestamp = (
-                            last_event_timestamp
-                            if last_event_timestamp
-                            else self._get_epoch_time(datetime.datetime.now())
-                        )
-                        # Store the last event timestamp in the storage.
-                        storage[PLUGIN_CHECKPOINT] = event_timestamp
-                        self.logger.debug(
-                            f"{self.log_prefix}: Maximum limit "
-                            f"of {MAX_INDICATOR_THRESHOLD} "
-                            f"indicators reached while "
-                            f"fetching indicators from "
-                            f"{PLATFORM_NAME} for a sync "
-                            "interval hence storing checkpoint"
-                            f" {event_timestamp} for next "
-                            "sync interval."
-                        )
-                        return (
-                            indicators,
-                            storage,
-                            ioc_counts,
-                            page_ioc_counts,
-                            skip_count,
-                            skipped_tags,
-                        )
-
-            except (ValidationError, Exception) as error:
-                error_message = (
-                    "Error occurred"
-                    if isinstance(error, ValidationError)
-                    else "Unexpected error occurred"
-                )
-                self.logger.info(
-                    f"{self.log_prefix}: {error_message} while "
-                    f"creating indicator hence "
-                    f"skipping this indicator. Error: {error}"
-                )
-                skip_count += 1
-
-        return (
-            indicators,
-            storage,
-            ioc_counts,
-            page_ioc_counts,
-            skip_count,
-            skipped_tags,
-        )
-
-    def _extract_iocs_from_alerts(
-        self,
-        data: Dict,
-        threat_data_type: List,
-        ioc_counts: Dict,
-        storage: Dict,
-        page_count: int,
-        skipped_tags: set,
-    ):
-        """Extract indicators from the Alerts received from the API.
+    def _get_pull_settings(self, configuration: Dict) -> Dict:
+        """Read the pull filters from the configuration.
 
         Args:
-            data (Dict): Data received from the API.
-            threat_data_type (List): Type of indicators to pull.
-            ioc_counts (Dict): Dictionary containing counts.
-            storage (Dict): Storage.
-            page_count (int): page indicators count.
-            skipped_tags (set): Skipped tags count.
+            configuration (Dict): Plugin configuration.
 
         Returns:
-            tuple: page_indicators, ioc_counts, storage, skip_count,
-              threshold_break, detection_timestamp, skipped_tags
+            Dict: Pull settings.
         """
-        alerts = data.get("reply", {}).get("alerts", [])
-        page_indicators = []
-        skip_count = 0
-        page_ioc_counts = {"sha256": 0, "md5": 0}
-        threshold_break = False
-        detection_timestamp = None
+        # Empty multichoice values mean all values (Case Domain: Security).
+        severities = [
+            SEVERITY_FILTER_VALUES.get(item, item)
+            for item in (configuration.get("severity") or SEVERITIES)
+        ]
+        threat_types = [
+            item
+            for item in (
+                configuration.get("threat_data_type") or THREAT_DATA_TYPES
+            )
+            if item in THREAT_DATA_TYPES
+        ]
+        return {
+            "threat_types": threat_types,
+            "case_domains": list(configuration.get("case_domain") or [])
+            or ["Security"],
+            "case_statuses": list(configuration.get("case_status") or []),
+            "severities": severities,
+            "only_malicious": self._is_yes(
+                configuration.get("only_malicious", "No")
+            ),
+            "tagging": self._is_yes(configuration.get("enable_tagging")),
+        }
 
-        for alert in alerts:
-            if alert.get("matching_status", "") not in [
-                "ResolvedFalsePositive",
-                "ResolvedDuplicate",
-            ]:
-                # Extract the detection timestamp for the checkpoint.
-                detection_timestamp = alert.get(
-                    "detection_timestamp",
-                    self._get_epoch_time(datetime.datetime.now()),
-                )
-
-                # Extract the indicators from the events.
-                (
-                    current_alert_indicators,
-                    storage,
-                    ioc_counts,
-                    page_ioc_counts,
-                    page_skip_count,
-                    current_skipped_tags,
-                ) = self._extract_iocs_from_events(
-                    alert,
-                    threat_data_type,
-                    ioc_counts,
-                    page_ioc_counts,
-                    storage,
-                )
-                skipped_tags.update(set(current_skipped_tags))
-                page_indicators.extend(current_alert_indicators)
-                skip_count += page_skip_count
-                # Break the execution if the threshold is reached.
-            if sum(ioc_counts.values()) >= MAX_INDICATOR_THRESHOLD:
-                threshold_break = True
-                self.logger.info(
-                    f"{self.log_prefix}: Maximum limit of "
-                    f"{MAX_INDICATOR_THRESHOLD} indicators exceeded. Hence"
-                    " storing last event timestamp "
-                    f'"{storage.get(PLUGIN_CHECKPOINT)}" in '
-                    "storage and remaining indicators will be pulled "
-                    "in the next sync interval."
-                )
-                break
-        self.logger.debug(
-            f"{self.log_prefix}: Pull stats: SHA256: "
-            f"{page_ioc_counts['sha256']} and MD5: "
-            f"{page_ioc_counts['md5']} were fetched in "
-            f"page {page_count}. Skip count: {skip_count}"
-        )
-        self.logger.info(
-            f"{self.log_prefix}: Successfully fetched "
-            f"{sum(page_ioc_counts.values())} indicator(s) in page"
-            f" {page_count}. Total indicator(s) fetched - "
-            f"{sum(ioc_counts.values())}."
-        )
-
-        return (
-            page_indicators,
-            ioc_counts,
-            storage,
-            skip_count,
-            threshold_break,
-            detection_timestamp,
-            skipped_tags,
-        )
-
-    def _checkpoint_helper(
-        self, storage: Dict, checkpoint, is_failure: bool = False
-    ) -> Dict:
-        """This is the helper method for Circuit Breaker.
-
-        Args:
-            storage (Dict): Storage dictionary
-            checkpoint (None,int): Checkpoint value to store.
-            is_failure (bool): False
-
-        Returns:
-            Dict: Storage
-        """
-        checkpoint_value = self._get_epoch_time(datetime.datetime.now())
-        if self.last_run_at and not is_failure:
-            checkpoint_value = self._get_epoch_time(self.last_run_at)
-        elif checkpoint:
-            checkpoint_value = checkpoint
-        storage[PLUGIN_CHECKPOINT] = checkpoint_value
-        return storage
+    # ------------------------------------------------------------------
+    # Pull
+    # ------------------------------------------------------------------
 
     def pull(self) -> List[Indicator]:
-        """Pull the Threat IoCs from Palo Alto Cortex XDR platform.
+        """Pull indicators from Cortex XDR case artifacts.
 
         Returns:
-            List[cte.models.Indicators]: List of indicator objects fetched
-            from the Palo Alto Cortex XDR platform.
+            List[Indicator]: Indicators, or a generator of
+                (indicators, sub_checkpoint) when CE supports
+                sub-checkpoints.
         """
-        is_pull_required = self.configuration.get(
-            "is_pull_required", ""
-        ).strip()
-
-        if is_pull_required == "Yes":
-            base_url = (
-                self.configuration.get("base_url", "").strip().strip("/")
-            )
-            url = f"{base_url}/public_api/v1/alerts/get_alerts_multi_events"
-
-            severity = self.configuration.get("severity", [])
-            threat_data_type = self.configuration.get("threat_data_type", [])
-            storage = self.storage if self.storage is not None else {}
-            offset1, offset2 = 0, 100
-            indicators = []
-            skipped_tags = set()
-            checkpoint, detection_checkpoint = None, None
-
-            if storage.get(PLUGIN_CHECKPOINT):
-                # Fetch timestamp from storage.
-                checkpoint = storage.get(
-                    PLUGIN_CHECKPOINT,
-                    self._get_epoch_time(datetime.datetime.now()),
-                )
-            else:
-                # Use the last_run_at or initial range in the initial run.
-                if self.last_run_at:
-                    checkpoint = self._get_epoch_time(self.last_run_at)
-                    self.logger.debug(
-                        f"{self.log_prefix}: Pulling indicators using "
-                        f"checkpoint {checkpoint} from {PLATFORM_NAME}."
-                    )
-                else:
-                    checkpoint = self._get_epoch_time(
-                        (
-                            datetime.datetime.now()
-                            - datetime.timedelta(
-                                days=self.configuration.get("days")
-                            )
-                        )
-                    )
-                    self.logger.debug(
-                        f"{self.log_prefix}: This is initial run of the plugin"
-                        f" hence pulling indicators of last "
-                        f"{self.configuration.get('days')} days "
-                        f"from {PLATFORM_NAME}."
-                    )
-
+        if not self._is_yes(self.configuration.get("is_pull_required")):
             self.logger.info(
-                f"{self.log_prefix}: Pulling indicators from {PLATFORM_NAME}."
-                f" Indicators having creation time greater than or equal to "
-                f"{checkpoint}, Threat type in {threat_data_type}, and "
-                f"severity in {severity} will be pulled."
-            )
-            page_count, skip_count = 1, 0
-            ioc_counts = {"sha256": 0, "md5": 0}
-            threshold_break = False
-            # Assign the value of checkpoint to detection checkpoint.
-            # It can be used in the failure scenario for first page.
-            detection_checkpoint = checkpoint
-            try:
-                while True:
-                    payload = json.dumps(
-                        {
-                            "request_data": {
-                                "filters": [
-                                    {
-                                        "field": "creation_time",
-                                        "operator": "gte",
-                                        "value": checkpoint,
-                                    },
-                                    {
-                                        "field": "severity",
-                                        "operator": "in",
-                                        "value": severity,
-                                    },
-                                ],
-                                "search_from": offset1,
-                                "search_to": offset2,
-                                "sort": {
-                                    "field": "creation_time",
-                                    "keyword": "asc",
-                                },
-                            }
-                        }
-                    )
-                    self.logger.debug(
-                        f"{self.log_prefix}: Pulling indicators for page "
-                        f"{page_count}. Search from: {offset1} and "
-                        f"Search to: {offset2}."
-                    )
-
-                    resp_json = self.palo_alto_cortex_helper.api_helper(
-                        url=url,
-                        method="POST",
-                        proxies=self.proxy,
-                        headers=self._authorize_request(
-                            configuration=self.configuration
-                        ),
-                        data=payload,
-                        verify=self.ssl_validation,
-                        is_handle_error_required=True,
-                        logger_msg=(
-                            "pulling indicators for page "
-                            f"{page_count} from {PLATFORM_NAME}"
-                        ),
-                    )
-                    (
-                        page_indicators,
-                        ioc_counts,
-                        storage,
-                        page_skip_count,
-                        threshold_break,
-                        detection_checkpoint,
-                        skipped_tags,
-                    ) = self._extract_iocs_from_alerts(
-                        resp_json,
-                        threat_data_type,
-                        ioc_counts,
-                        storage,
-                        page_count,
-                        skipped_tags,
-                    )
-                    indicators.extend(page_indicators)
-                    skip_count += page_skip_count
-
-                    if (
-                        resp_json.get("reply", {}).get("total_count", 0)
-                        < offset2
-                        or threshold_break
-                    ):
-                        break
-
-                    offset1 = offset1 + 100
-                    offset2 = offset2 + 100
-                    page_count += 1
-
-                if skip_count > 0:
-                    self.logger.info(
-                        f"{self.log_prefix}: Skipped {skip_count} record(s) as"
-                        " indicator value might be None or invalid."
-                    )
-
-                if skipped_tags:
-                    self.logger.info(
-                        (
-                            f"{self.log_prefix}: Skipped following tags(s) "
-                            "because they were longer than expected size or "
-                            "due to some other exceptions that occurred "
-                            f"while creation of them: {list(skipped_tags)}"
-                        )
-                    )
-                self.logger.info(
-                    f"{self.log_prefix}: Successfully fetched "
-                    f"{sum(ioc_counts.values())} indicator(s) from "
-                    f"{PLATFORM_NAME}. Total {ioc_counts['sha256']} SHA256"
-                    f" and {ioc_counts['md5']} MD5 were fetched."
-                )
-
-                if not threshold_break:
-                    storage = self._checkpoint_helper(
-                        storage, detection_checkpoint
-                    )
-            except PaloAltoCortexNetworksXDRPluginException:
-                storage = self._checkpoint_helper(
-                    storage, detection_checkpoint, True
-                )
-                self.logger.info(
-                    f"{self.log_prefix}: Successfully fetched "
-                    f"{sum(ioc_counts.values())} indicator(s) from "
-                    f"{PLATFORM_NAME}. Total {ioc_counts['sha256']} SHA256"
-                    f" and {ioc_counts['md5']} MD5 were fetched."
-                )
-            except Exception as err:
-                storage = self._checkpoint_helper(
-                    storage, detection_checkpoint, True
-                )
-                err_msg = (
-                    f"{self.log_prefix}: Error occurred while executing the "
-                    f"pull cycle for page {page_count}. "
-                    "The pulling of the indicators will be resumed in the "
-                    f"next pull cycle. Error: {err}."
-                )
-                self.logger.error(
-                    message=err_msg, details=traceback.format_exc()
-                )
-                self.logger.info(
-                    f"{self.log_prefix}: Successfully fetched "
-                    f"{sum(ioc_counts.values())} indicator(s) from "
-                    f"{PLATFORM_NAME}. Total {ioc_counts['sha256']} SHA256"
-                    f" and {ioc_counts['md5']} MD5 were fetched."
-                )
-            self.logger.debug(
-                f"{self.log_prefix}: Successfully executed pull "
-                f"method for {self.plugin_name}. Storage: {storage}"
-            )
-            return indicators
-
-        else:
-            self.logger.info(
-                f"{self.log_prefix}: Polling is disabled in configuration "
-                "parameters hence skipping pulling of indicators from "
-                f"{PLATFORM_NAME}."
+                f"{self.log_prefix}: Polling is disabled in the "
+                f"configuration. Skipping pull from {PLATFORM_NAME}."
             )
             return []
+        if hasattr(self, "sub_checkpoint"):
 
-    def _extract_host(self, url):
-        """Extract host from URL.
+            def wrapper(self):
+                yield from self._pull()
 
-        Args:
-            url (st): URL value received form indicator object.
-        Raises:
-            ValueError: If not able to extract host.
-
-        Returns:
-            str: host/url
-        """
+            return wrapper(self)
+        indicators = []
         try:
-            host_regex = r"^(?:[a-zA-Z]*:\/\/)?([\w\-\.]+)(?:\/)?"
-            host = re.findall(host_regex, url).pop()
-            if host:
-                return host
-            else:
-                raise ValueError("Could not extract host name")
-        except Exception:
-            return url
-
-    def _validate_domain(self, value: str) -> bool:
-        """Validate domain name.
-
-        Args:
-            value (str): Domain name.
-
-        Returns:
-            bool: Whether the name is valid or not.
-        """
-        if re.match(
-            r"^((?=[a-z0-9-]{1,63}\.)(xn--)?[a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,63}$",  # noqa
-            value,
-        ):
-            return True
-        else:
-            return False
-
-    def _is_valid_ipv4(self, address: str) -> bool:
-        """Validate IPv4 address.
-
-        Args:
-            address (str): Address to validate.
-
-        Returns:
-            bool: True if valid else False.
-        """
-        try:
-            ipaddress.IPv4Address(address)
-            return True
-        except Exception:
-            return False
-
-    def _generate_payloads(self, indicators: List[Indicator]) -> List[Dict]:
-        """Generate payloads from the indicators received from business rule.
-
-        Args:
-            indicators (List[Indicator]): Indicators
-
-        Returns:
-            List: List of payloads.
-        """
-        self.logger.debug(
-            f"{self.log_prefix}: Filtering indicators "
-            "received from business rule."
-        )
-        payloads = []
-        total_ioc_count, skip_count = 0, 0
-        for indicator in indicators:
-            total_ioc_count += 1
-            payload = {
-                "severity": INTERNAL_SEVERITY_TO_CORTEX[indicator.severity],
-                "comment": str(indicator.comments),
-                "vendors": [{"vendor_name": "Netskope Cloud Exchange"}],
-                "expiration_date": int(indicator.expiresAt.strftime(r"%s"))
-                * 1000,
-            }
-            if indicator.type in [IndicatorType.MD5, IndicatorType.SHA256]:
-                payload.update(
-                    {
-                        "indicator": indicator.value,
-                        "type": "HASH",
-                    }
-                )
-                payloads.append(payload)
-            elif indicator.type == IndicatorType.URL:
-                try:
-                    url_value = indicator.value
-                    # If host is a valid domain then
-                    if self._validate_domain(url_value):
-                        payload.update(
-                            {"indicator": url_value, "type": "DOMAIN_NAME"}
-                        )
-                        payloads.append(payload)
-                    elif self._is_valid_ipv4(url_value):
-                        payload.update(
-                            {"indicator": indicator.value, "type": "IP"}
-                        )
-                        payloads.append(payload)
-                    else:
-                        skip_count += 1
-                except Exception:
-                    skip_count += 1
-
-        if skip_count > 0:
+            for batch in self._pull():
+                indicators.extend(batch)
+        except PaloAltoNetworksCortexXDRPluginException:
             self.logger.info(
-                f"{self.log_prefix}: Skipped {skip_count} indicator(s) "
-                "for sharing as they might have invalid Domain "
-                "or IPv4 value."
+                f"{self.log_prefix}: Pull stopped early. Keeping "
+                f"{len(indicators)} indicator(s) pulled so far. The next "
+                "cycle starts from the last saved checkpoint."
             )
-
         self.logger.info(
-            f"{self.log_prefix}: Successfully filtered "
-            f"{len(payloads)} indicators from {total_ioc_count}"
-            f" total indicators received from business rule."
+            f"{self.log_prefix}: Total {len(indicators)} indicator(s) "
+            f"fetched from {PLATFORM_NAME}."
         )
-        return payloads
+        return indicators
 
-    def divide_in_chunks(self, indicators, chunk_size):
-        """Return Fixed size chunks from list."""
-        for i in range(0, len(indicators), chunk_size):
-            yield indicators[i : i + chunk_size]  # noqa
+    def _get_pull_start(self, storage: Dict) -> Tuple[int, str]:
+        """Get the pull window start in epoch ms.
 
-    def push(self, indicators: List[Indicator], action_dict: Dict):
-        """Push the Indicator list to Palo Alto Cortex XDR.
+        Order: sub-checkpoint, saved checkpoint, last run time, then
+        the initial range. A storage that only has the v1.0.0 key starts
+        a fresh initial range.
 
         Args:
-            indicators (List[cte.models.Indicators]): List of Indicator
-            objects to be pushed.
+            storage (Dict): Plugin storage.
+
         Returns:
-            cte.plugin_base.PushResult: PushResult object with success
-            flag and Push result message.
+            Tuple[int, str]: Start time and a short reason for the log.
         """
-        fqdn = self.configuration.get("base_url", "").strip().strip("/")
-        url = f"{fqdn}/public_api/v1/indicators/insert_jsons"
-        action_value = action_dict.get("value", "")
-        if action_value == "create_iocs":
-            self.logger.info(
-                f"{self.log_prefix}: Executing push method for "
-                f'"{action_value}" target action.'
+        sub_checkpoint = getattr(self, "sub_checkpoint", None)
+        if isinstance(sub_checkpoint, dict):
+            value = self._to_int(sub_checkpoint.get(SUB_CHECKPOINT_FIELD))
+            if value is not None:
+                return value, "sub-checkpoint"
+        saved = storage.get(CHECKPOINT_KEY)
+        if isinstance(saved, dict):
+            value = self._to_int(saved.get(SUB_CHECKPOINT_FIELD))
+            if value is not None:
+                return value, "saved checkpoint"
+        elif (
+            not saved
+            and self.last_run_at
+            and LEGACY_CHECKPOINT_KEY not in storage
+        ):
+            return epoch_ms(self.last_run_at), "last run time"
+        days = self._to_int(self.configuration.get("days")) or 7
+        start = datetime.now() - timedelta(days=days)
+        return epoch_ms(start), f"initial range of {days} day(s)"
+
+    def _pull(
+        self, is_retraction: bool = False, retraction_start_ms: int = None
+    ) -> Iterator:
+        """Pull indicators page by page.
+
+        Args:
+            is_retraction (bool): True to only collect values for the
+                retraction check. No storage or tag changes are made.
+            retraction_start_ms (int): Retraction window start.
+
+        Yields:
+            Pull: (indicators, sub_checkpoint) or indicators.
+            Retraction: set of indicator values per page.
+        """
+        if is_retraction:
+            self._set_retraction_prefix()
+        settings = self._get_pull_settings(self.configuration)
+        storage = self._get_storage()
+        end_ms = now_epoch_ms()
+        if is_retraction:
+            start_ms, reason = retraction_start_ms, "retraction interval"
+        else:
+            start_ms, reason = self._get_pull_start(storage)
+        self._log_pull_start(settings, start_ms, end_ms, reason)
+        stats = self._new_pull_stats()
+        if not is_retraction and not isinstance(
+            storage.get(CHECKPOINT_KEY), dict
+        ):
+            # Stamp the start now, so a run that stops early does not
+            # make the next run start from last_run_at.
+            self._save_checkpoint(storage, start_ms)
+        saved_time = None
+        for page, cases in self._iter_case_pages(
+            settings, start_ms, end_ms, is_retraction
+        ):
+            if is_retraction:
+                yield self._collect_page_values(cases, settings, stats)
+                continue
+            batch, last_time = self._build_page_indicators(
+                cases, settings, stats
             )
-            batch_size = int(
-                action_dict.get("parameters", {}).get("batch_size")
+            self._log_page_stats(page, batch, stats)
+            if batch and hasattr(self, "sub_checkpoint"):
+                yield batch, {SUB_CHECKPOINT_FIELD: last_time}
+            elif batch:
+                yield batch
+            # Code after a yield runs only when CE asks for the next
+            # batch, so the checkpoint never moves past unsaved data.
+            if last_time is not None:
+                saved_time = last_time
+                self._save_checkpoint(storage, last_time)
+        if is_retraction:
+            return
+        if saved_time is None:
+            # No case in the window. Keep the same start.
+            self._save_checkpoint(storage, start_ms)
+        self._log_pull_summary(stats)
+
+    def _save_checkpoint(self, storage: Dict, value: int):
+        """Save the pull checkpoint and drop the v1.0.0 key.
+
+        Args:
+            storage (Dict): Plugin storage.
+            value (int): modification_time of the last processed case.
+        """
+        storage[CHECKPOINT_KEY] = {SUB_CHECKPOINT_FIELD: value}
+        storage.pop(LEGACY_CHECKPOINT_KEY, None)
+
+    def _log_pull_start(
+        self, settings: Dict, start_ms: int, end_ms: int, reason: str
+    ):
+        """Log the pull window and filters.
+
+        Args:
+            settings (Dict): Pull settings.
+            start_ms (int): Window start.
+            end_ms (int): Window end.
+            reason (str): Where the start time came from.
+        """
+        statuses = settings["case_statuses"] or "all"
+        self.logger.info(
+            f"{self.log_prefix}: Pulling cases from {PLATFORM_NAME} updated "
+            f"from {format_epoch_ms(start_ms)} to {format_epoch_ms(end_ms)} "
+            f"(start taken from the {reason}). Case domain: "
+            f"{settings['case_domains']}, severity: "
+            f"{settings['severities']}, case status: {statuses}."
+        )
+        self.logger.debug(
+            f"{self.log_prefix}: Pull window in epoch ms: {start_ms} to "
+            f"{end_ms}."
+        )
+
+    @staticmethod
+    def _new_pull_stats() -> Dict:
+        """Create empty pull statistics.
+
+        Returns:
+            Dict: Statistics dictionary.
+        """
+        return {
+            "counts": {key: 0 for key in PULL_COUNT_LABELS},
+            "page_counts": {key: 0 for key in PULL_COUNT_LABELS},
+            "total": 0,
+            "cases_checked": 0,
+            "cases_status_skipped": 0,
+            "cases_failed": 0,
+            "failed_case_ids": [],
+            "failed": 0,
+            "skipped": {
+                SKIP_INVALID: 0,
+                SKIP_EMPTY: 0,
+                SKIP_UNSUPPORTED: 0,
+                "type_not_selected": 0,
+                "not_malicious": 0,
+                "duplicate": 0,
+            },
+        }
+
+    def _iter_case_pages(
+        self,
+        settings: Dict,
+        start_ms: int,
+        end_ms: int,
+        is_retraction: bool,
+    ) -> Iterator[Tuple[int, List[Dict]]]:
+        """Page through case/search, oldest change first.
+
+        Pages are read by time, not by offset: each next page asks for
+        cases changed at or after the last case seen, and drops the
+        cases already returned at that exact time. Offset paging would
+        skip a case when another case changes during the run and leaves
+        the result set. Offsets are used only inside one time value that
+        fills a whole page.
+
+        Args:
+            settings (Dict): Pull settings.
+            start_ms (int): Window start in epoch ms.
+            end_ms (int): Window end in epoch ms.
+            is_retraction (bool): True for the retraction check.
+
+        Raises:
+            PaloAltoNetworksCortexXDRPluginException: When a page can not
+                be fetched.
+
+        Yields:
+            Tuple[int, List[Dict]]: Page number and new cases.
+        """
+        cursor, offset, page = start_ms, 0, 1
+        seen_at_cursor = set()
+        while True:
+            cases = self._search_cases(
+                settings, cursor, end_ms, offset, page, is_retraction
             )
-
-            # Generate Payloads
-            payloads = self._generate_payloads(indicators)
-            total_indicators_count = len(payloads)
-            self.logger.debug(
-                f"{self.log_prefix}: {total_indicators_count} indicator(s) "
-                f"will be shared with {PLATFORM_NAME} in the batch of "
-                f"{batch_size}."
-            )
-
-            push_success, push_failed = 0, 0
-
-            # Share indicators in the batch of Batch Size
-            # provided in the action configuration.
-            for batch in self.divide_in_chunks(payloads, batch_size):
-                chunk_size = len(batch)
-
-                # Create Payload.
-                final_data = {"request_data": batch, "validate": True}
-                self.logger.debug(
-                    f"{self.log_prefix}: Sharing {chunk_size} indicator(s)"
-                    f" with {PLATFORM_NAME}."
+            new_cases = [
+                case
+                for case in cases
+                if not (
+                    self._to_int(case.get(CASE_TIME_FIELD)) == cursor
+                    and case.get("case_id") in seen_at_cursor
                 )
-                logger_msg = f"sharing indicators to {PLATFORM_NAME}"
-                try:
-                    response = self.palo_alto_cortex_helper.api_helper(
-                        url=url,
-                        method="POST",
-                        headers=self._authorize_request(
-                            configuration=self.configuration
-                        ),
-                        data=json.dumps(final_data),
-                        proxies=self.proxy,
-                        verify=self.ssl_validation,
-                        is_handle_error_required=False,
-                        logger_msg=logger_msg,
-                    )
-                    if response.status_code in [200, 201]:
-                        resp_json = (
-                            self.palo_alto_cortex_helper.parse_response(
-                                response
-                            )
-                        )
-                        validation_errors = resp_json.get("reply", {}).get(
-                            "validation_errors", False
-                        )
-                        batch_fail_count = len(validation_errors)
-                        batch_push_count = chunk_size - len(validation_errors)
-                        if batch_fail_count > 0:
-                            msg = (
-                                f"Successfully shared shared "
-                                f"{batch_push_count} indicators"
-                                f" and failed to share {batch_fail_count} "
-                                f"indicators to {PLATFORM_NAME}."
-                            )
-                            self.logger.info(
-                                message=f"{self.log_prefix}: {msg}"
-                            )
-
-                        push_success += batch_push_count
-                        push_failed += batch_fail_count
-                    else:
-                        self.palo_alto_cortex_helper.handle_error(
-                            response, logger_msg
-                        )
-
-                    self.logger.info(
-                        f"{self.log_prefix}: Successfully shared "
-                        f"{push_success} indicator(s) out of "
-                        f"{total_indicators_count} indicator(s) "
-                        f"on {PLATFORM_NAME}."
-                    )
-                except PaloAltoCortexNetworksXDRPluginException as exp:
-                    err_msg = (
-                        f"Error occurred while sharing indicators "
-                        f"to {PLATFORM_NAME}. Hence skipping this batch."
-                    )
-                    self.logger.error(
-                        f"{self.log_prefix}: {err_msg} Error: {exp}",
-                        details=str(traceback.format_exc()),
-                    )
-                    push_failed += chunk_size
-                except Exception as exp:
-                    err_msg = (
-                        f"Unexpected error occurred while sharing indicators "
-                        f"to {PLATFORM_NAME}. Hence skipping this batch."
-                    )
-                    self.logger.error(
-                        f"{self.log_prefix}: {err_msg} Error: {exp}",
-                        details=str(traceback.format_exc()),
-                    )
-                    push_failed += chunk_size
-            log_msg_push = (
-                f"Successfully shared {push_success} indicator(s) and "
-                f"{push_failed} indicator(s) failed to be shared "
-                f"with {PLATFORM_NAME}."
+            ]
+            if new_cases:
+                yield page, new_cases
+            if len(cases) < PULL_PAGE_SIZE:
+                return
+            last_time = self._to_int(cases[-1].get(CASE_TIME_FIELD))
+            if last_time is None or last_time <= cursor:
+                offset += PULL_PAGE_SIZE
+            else:
+                cursor, offset, seen_at_cursor = last_time, 0, set()
+            seen_at_cursor.update(
+                case.get("case_id")
+                for case in cases
+                if self._to_int(case.get(CASE_TIME_FIELD)) == cursor
             )
+            page += 1
 
-            log_msg_action = (
-                "Successfully executed push method for "
-                f'{action_dict.get("value", "")} '
-                "target action."
+    def _search_cases(
+        self,
+        settings: Dict,
+        start_ms: int,
+        end_ms: int,
+        offset: int,
+        page: int,
+        is_retraction: bool,
+    ) -> List[Dict]:
+        """Fetch one page of cases from case/search.
+
+        Args:
+            settings (Dict): Pull settings.
+            start_ms (int): Page start time in epoch ms.
+            end_ms (int): Window end in epoch ms.
+            offset (int): search_from value.
+            page (int): Page number, for logs.
+            is_retraction (bool): True for the retraction check.
+
+        Returns:
+            List[Dict]: Cases.
+        """
+        body = {
+            "request_data": {
+                "filters": build_case_filters(
+                    start_ms,
+                    end_ms,
+                    settings["case_domains"],
+                    settings["severities"],
+                    settings["case_statuses"],
+                ),
+                "search_from": offset,
+                "search_to": offset + PULL_PAGE_SIZE,
+                "sort": {"field": CASE_TIME_FIELD, "keyword": SORT_ORDER_ASC},
+            }
+        }
+        reply = self._get_reply(
+            self.cortex_helper.api_helper(
+                logger_msg=(
+                    f"fetching cases for page {page} from {PLATFORM_NAME}"
+                ),
+                url=self.cortex_helper.build_url(
+                    CASE_SEARCH_ENDPOINT, self.configuration
+                ),
+                method="POST",
+                configuration=self.configuration,
+                json=body,
+                verify=self.ssl_validation,
+                proxies=self.proxy,
+                is_retraction=is_retraction,
+            ),
+            f"fetching cases for page {page}",
+        )
+        cases = [
+            case
+            for case in as_list(reply.get("DATA"))
+            if isinstance(case, dict)
+        ]
+        self.logger.info(
+            f"{self.log_prefix}: Fetched {len(cases)} case(s) in page {page} "
+            f"from {PLATFORM_NAME}."
+        )
+        self.logger.debug(
+            f"{self.log_prefix}: Page {page} asked for cases changed from "
+            f"{start_ms} (offset {offset}). Matching case(s): "
+            f"{reply.get('FILTER_COUNT')}."
+        )
+        return cases
+
+    def _get_reply(self, response, logger_msg: str) -> Dict:
+        """Read the "reply" object of a case/search response.
+
+        Args:
+            response: Parsed response.
+            logger_msg (str): Operation text.
+
+        Raises:
+            PaloAltoNetworksCortexXDRPluginException: When the response
+                has no reply object.
+
+        Returns:
+            Dict: Reply object.
+        """
+        reply = response.get("reply") if isinstance(response, dict) else None
+        if isinstance(reply, dict):
+            return reply
+        err_msg = f"Unexpected response received while {logger_msg}."
+        self.logger.error(
+            message=f"{self.log_prefix}: {err_msg}",
+            details=f"API response: {str(response)[:1000]}",
+            resolution=f"Check that the Base URL points to {PLATFORM_NAME}.",
+        )
+        raise PaloAltoNetworksCortexXDRPluginException(err_msg)
+
+    def _fetch_case_artifacts(self, case_id, is_retraction: bool = False):
+        """Fetch the artifacts of one case.
+
+        Args:
+            case_id: Case ID.
+            is_retraction (bool): True for the retraction check.
+
+        Returns:
+            list: case/artifacts response (a top-level list).
+        """
+        endpoint = CASE_ARTIFACTS_ENDPOINT.format(case_id=case_id)
+        return self.cortex_helper.api_helper(
+            logger_msg=(
+                f"fetching artifacts of case '{case_id}' from {PLATFORM_NAME}"
+            ),
+            url=self.cortex_helper.build_url(endpoint, self.configuration),
+            method="GET",
+            configuration=self.configuration,
+            verify=self.ssl_validation,
+            proxies=self.proxy,
+            is_retraction=is_retraction,
+        )
+
+    def _build_page_indicators(
+        self, cases: List[Dict], settings: Dict, stats: Dict
+    ) -> Tuple[List[Indicator], Optional[int]]:
+        """Create the indicators for one page of cases.
+
+        A case whose artifacts can not be fetched (after the retries for
+        429 and 5xx) is skipped and the pull moves on. The error is
+        logged by the API helper. The checkpoint is not held back for
+        it: only a case/search failure stops the pull.
+
+        Args:
+            cases (List[Dict]): Cases in the page.
+            settings (Dict): Pull settings.
+            stats (Dict): Pull statistics, updated in place.
+
+        Returns:
+            Tuple: Indicators and the modification_time of the last case.
+        """
+        indicators, last_time = [], None
+        for case in cases:
+            case_time = self._to_int(case.get(CASE_TIME_FIELD))
+            last_time = case_time if case_time is not None else last_time
+            stats["cases_checked"] += 1
+            if not case_matches_status(case, settings["case_statuses"]):
+                stats["cases_status_skipped"] += 1
+                continue
+            case_id = case.get("case_id")
+            try:
+                artifacts = self._fetch_case_artifacts(case_id)
+            except PaloAltoNetworksCortexXDRPluginException:
+                stats["cases_failed"] += 1
+                stats["failed_case_ids"].append(case_id)
+                self.logger.info(
+                    f"{self.log_prefix}: Skipping case '{case_id}' because "
+                    "its artifacts could not be fetched. Moving on to the "
+                    "next case."
+                )
+                continue
+            indicators.extend(
+                self._create_case_indicators(case, artifacts, settings, stats)
             )
+        return indicators, last_time
+
+    def _create_case_indicators(
+        self, case: Dict, artifacts, settings: Dict, stats: Dict
+    ) -> List[Indicator]:
+        """Create indicators from the artifacts of one case.
+
+        Tags come only from this case. A value is kept once per case;
+        the same value in another case is sent again so CE adds that
+        case's tags too.
+
+        Args:
+            case (Dict): Case record.
+            artifacts: case/artifacts response.
+            settings (Dict): Pull settings.
+            stats (Dict): Pull statistics, updated in place.
+
+        Returns:
+            List[Indicator]: Indicators.
+        """
+        case_tags = (
+            self._create_tags(build_case_tag_names(case))
+            if settings["tagging"]
+            else []
+        )
+        extended_info = get_valid_url(case.get("xdr_url"))
+        indicators, seen = [], set()
+        for artifact, is_file in iter_artifact_rows(artifacts):
+            for choice, kind, value, skip_reason in read_artifact_values(
+                artifact
+            ):
+                skip_reason = skip_reason or self._get_selection_skip_reason(
+                    choice, kind, value, artifact, is_file, settings, seen
+                )
+                if skip_reason:
+                    stats["skipped"][skip_reason] += 1
+                    continue
+                seen.add((kind, value))
+                indicator = self._create_indicator(
+                    case,
+                    artifact if is_file else None,
+                    kind,
+                    value,
+                    case_tags,
+                    extended_info,
+                    settings["tagging"],
+                )
+                if indicator is None:
+                    stats["failed"] += 1
+                    continue
+                indicators.append(indicator)
+                stats["counts"][kind] += 1
+                stats["page_counts"][kind] += 1
+                stats["total"] += 1
+        return indicators
+
+    @staticmethod
+    def _get_selection_skip_reason(
+        choice: str,
+        kind: str,
+        value: str,
+        artifact: Dict,
+        is_file: bool,
+        settings: Dict,
+        seen: Set,
+    ) -> Optional[str]:
+        """Apply the configured artifact filters.
+
+        Only Malicious applies to file hashes only. Network artifacts
+        have no maliciousness field, so they are always kept.
+
+        Args:
+            choice (str): Type of Threat data choice that controls the
+                value (sha256; ip for an IP or CIDR; domain for a domain;
+                url for any other network field value).
+            kind (str): Value kind, for example ipv6_cidr or url.
+            value (str): Indicator value.
+            artifact (Dict): Artifact row.
+            is_file (bool): True for a file artifact.
+            settings (Dict): Pull settings.
+            seen (Set): (kind, value) pairs already used in this case.
+
+        Returns:
+            Optional[str]: Skip reason, or None to keep the artifact.
+        """
+        if choice not in settings["threat_types"]:
+            return "type_not_selected"
+        if (
+            is_file
+            and settings["only_malicious"]
+            and not is_malicious_file(artifact)
+        ):
+            return "not_malicious"
+        if (kind, value) in seen:
+            return "duplicate"
+        return None
+
+    def _create_indicator(
+        self,
+        case: Dict,
+        file_artifact: Optional[Dict],
+        kind: str,
+        value: str,
+        case_tags: List[str],
+        extended_info: Optional[str],
+        tagging: bool,
+    ) -> Optional[Indicator]:
+        """Create one indicator. Errors skip this indicator only.
+
+        Severity, reputation, firstSeen and lastSeen are left to CE on
+        purpose: Cortex gives them for the case, not the artifact.
+
+        Args:
+            case (Dict): Case record.
+            file_artifact (Optional[Dict]): File artifact or None.
+            kind (str): Value kind, a key of KIND_TO_INDICATOR_TYPE.
+            value (str): Indicator value.
+            case_tags (List[str]): Tags of the case.
+            extended_info (Optional[str]): Case URL.
+            tagging (bool): True when tagging is enabled.
+
+        Returns:
+            Optional[Indicator]: Indicator, or None when it failed.
+        """
+        tags = list(case_tags)
+        if tagging and file_artifact:
+            tags = unique_values(
+                tags + self._create_tags(build_file_tag_names(file_artifact))
+            )
+        indicator_type = KIND_TO_INDICATOR_TYPE[kind]
+        if indicator_type is None:
+            # This CE has no CIDR type (before CE 7.0.0). The tag marks
+            # what the URL indicator really is, so it is added even when
+            # tagging is off.
+            indicator_type = FALLBACK_INDICATOR_TYPE
+            tags = unique_values(
+                tags + self._create_tags([FALLBACK_TAGS[kind]])
+            )
+        kwargs = {
+            "value": value,
+            "type": indicator_type,
+            "comments": build_comment(case),
+            "tags": tags,
+        }
+        if extended_info:
+            kwargs["extendedInformation"] = extended_info
+        try:
+            return Indicator(**kwargs)
+        except ValidationError as error:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Skipping indicator '{value}' from "
+                    f"case '{case.get('case_id')}' because it is not valid. "
+                    f"Error: {error}"
+                ),
+                resolution=(
+                    f"Check the artifact value in the case on {PLATFORM_NAME}."
+                ),
+            )
+        except Exception as error:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred while "
+                    f"creating indicator '{value}'. Error: {error}"
+                ),
+                details=traceback.format_exc(),
+            )
+        return None
+
+    def _create_tags(self, tag_names: List[str]) -> List[str]:
+        """Create tags in CE and return the names that can be used.
+
+        Names are stripped once and the same text is used for TagIn and
+        the indicator. Names over 500 characters are skipped.
+
+        Args:
+            tag_names (List[str]): Tag names.
+
+        Returns:
+            List[str]: Usable tag names.
+        """
+        usable = []
+        for raw_name in tag_names:
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            if len(name) > MAX_TAG_LENGTH:
+                self._skipped_tags.add(f"{name[:50]}...")
+                continue
+            if name in self._known_tags or self._ensure_tag(name):
+                self._known_tags.add(name)
+                usable.append(name)
+            else:
+                self._skipped_tags.add(name)
+        return unique_values(usable)
+
+    def _ensure_tag(self, name: str) -> bool:
+        """Create a tag if it does not exist.
+
+        Args:
+            name (str): Tag name.
+
+        Returns:
+            bool: True when the tag exists after the call.
+        """
+        if self._tag_utils is None:
+            self._tag_utils = TagUtils()
+        try:
+            if not self._tag_utils.exists(name):
+                self._tag_utils.create_tag(TagIn(name=name, color=TAG_COLOR))
+            return True
+        except (ValueError, ValidationError):
+            # The tag may have been created by another run meanwhile.
+            try:
+                return bool(self._tag_utils.exists(name))
+            except Exception:
+                return False
+        except Exception as error:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred while "
+                    f"creating tag '{name}'. Error: {error}"
+                ),
+                details=traceback.format_exc(),
+            )
+            return False
+
+    def _collect_page_values(
+        self, cases: List[Dict], settings: Dict, stats: Dict
+    ) -> Set[str]:
+        """Collect indicator values of a page for the retraction check.
+
+        Every type this plugin can pull is collected, whatever Type of
+        Threat data or Only Malicious say, so a settings change never
+        retracts old indicators. A deleted case (404) holds no values.
+        Any other artifact error stops the check, so no indicator is
+        retracted from partial data.
+
+        Args:
+            cases (List[Dict]): Cases in the page.
+            settings (Dict): Pull settings.
+            stats (Dict): Pull statistics, updated in place.
+
+        Returns:
+            Set[str]: Lowercase indicator values.
+        """
+        values = set()
+        for case in cases:
+            stats["cases_checked"] += 1
+            if not case_matches_status(case, settings["case_statuses"]):
+                stats["cases_status_skipped"] += 1
+                continue
+            try:
+                artifacts = self._fetch_case_artifacts(
+                    case.get("case_id"), is_retraction=True
+                )
+            except PaloAltoNetworksCortexXDRPluginException as error:
+                if error.status_code != CASE_GONE_STATUS_CODE:
+                    raise
+                continue
+            for artifact, _ in iter_artifact_rows(artifacts):
+                for _, _, value, skip_reason in read_artifact_values(
+                    artifact
+                ):
+                    if not skip_reason:
+                        values.add(value.lower())
+        return values
+
+    def _log_page_stats(self, page: int, batch: List, stats: Dict):
+        """Log the indicators pulled in one page.
+
+        Args:
+            page (int): Page number.
+            batch (List): Indicators of the page.
+            stats (Dict): Pull statistics.
+        """
+        type_text = ", ".join(
+            f"{label}: {stats['page_counts'][key]}"
+            for key, label in PULL_COUNT_LABELS.items()
+        )
+        stats["page_counts"] = {key: 0 for key in PULL_COUNT_LABELS}
+        self.logger.info(
+            f"{self.log_prefix}: Pulled {len(batch)} indicator(s) in page "
+            f"{page} from {PLATFORM_NAME} ({type_text}). Total "
+            f"indicator(s) pulled: {stats['total']}."
+        )
+
+    def _log_pull_summary(self, stats: Dict):
+        """Log the totals of the pull.
+
+        Args:
+            stats (Dict): Pull statistics.
+        """
+        counts, skipped = stats["counts"], stats["skipped"]
+        type_text = ", ".join(
+            f"{label}: {counts[key]}"
+            for key, label in PULL_COUNT_LABELS.items()
+        )
+        self.logger.info(
+            f"{self.log_prefix}: Pulled {stats['total']} indicator(s) from "
+            f"{PLATFORM_NAME}. {type_text}. Cases checked: "
+            f"{stats['cases_checked']}, skipped by case status: "
+            f"{stats['cases_status_skipped']}, artifacts not fetched: "
+            f"{stats['cases_failed']}. Skipped artifact(s): type not "
+            f"selected {skipped['type_not_selected']}, not malicious "
+            f"{skipped['not_malicious']}, repeated in a case "
+            f"{skipped['duplicate']}, invalid {skipped[SKIP_INVALID]}, "
+            f"empty {skipped[SKIP_EMPTY]}, unsupported "
+            f"{skipped[SKIP_UNSUPPORTED]}. Failed indicator(s): "
+            f"{stats['failed']}."
+        )
+        failed_ids = stats["failed_case_ids"]
+        if failed_ids:
+            shown = failed_ids[:MAX_FAILED_CASE_IDS_LOGGED]
+            more = len(failed_ids) - len(shown)
+            more_text = f" and {more} more" if more else ""
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Indicators of {len(failed_ids)} "
+                    "case(s) were not pulled because their artifacts could "
+                    f"not be fetched: {shown}{more_text}."
+                ),
+                resolution=(
+                    f"Check these cases on {PLATFORM_NAME}. A case is read "
+                    "again only when it changes after this pull."
+                ),
+            )
+        if self._skipped_tags:
             self.logger.info(
-                f"{self.log_prefix}: {log_msg_push} {log_msg_action}"
+                f"{self.log_prefix}: Skipped {len(self._skipped_tags)} "
+                "tag(s) because they were too long or could not be "
+                f"created: {sorted(self._skipped_tags)}."
             )
-            return PushResult(
-                success=True,
-                message=log_msg_action,
+
+    # ------------------------------------------------------------------
+    # Push
+    # ------------------------------------------------------------------
+
+    def push(
+        self,
+        indicators: List[Indicator],
+        action_dict: Dict,
+        source: str = None,
+        business_rule: str = None,
+        plugin_name: str = None,
+    ) -> PushResult:
+        """Share indicators to Cortex XDR IOC rules.
+
+        Args:
+            indicators (List[Indicator]): Indicators to share.
+            action_dict (Dict): Action dictionary.
+            source (str): Source configuration name.
+            business_rule (str): Business rule name.
+            plugin_name (str): Source plugin name.
+
+        Returns:
+            PushResult: Result with failed and skipped indicator values.
+        """
+        action_label = action_dict.get("label") or CREATE_IOCS_LABEL
+        action_value = action_dict.get("value")
+        self.logger.info(
+            f"{self.log_prefix}: Executing push for '{action_label}' action."
+        )
+        if action_value != CREATE_IOCS_ACTION:
+            err_msg = (
+                f"Unsupported action '{action_value}'. Supported action: "
+                f"{CREATE_IOCS_LABEL}."
             )
+            self.logger.error(
+                message=f"{self.log_prefix}: {err_msg}",
+                resolution="Select the Create IOCs action in the rule.",
+            )
+            return PushResult(success=False, message=err_msg)
+        batch_size = self._get_push_batch_size(
+            action_dict.get("parameters") or {}
+        )
+        rows, skipped_iocs = self._build_push_rows(indicators)
+        failed_iocs = []
+        for batch_number, batch in enumerate(
+            chunk_list(rows, batch_size), start=1
+        ):
+            failed_iocs.extend(self._share_batch(batch, batch_number))
+        total = len(rows)
+        shared = total - len(failed_iocs)
+        message = (
+            f"Shared {shared} out of {total} indicator(s) to "
+            f"{PLATFORM_NAME}. Failed: {len(failed_iocs)}. Skipped "
+            f"(type not supported): {len(skipped_iocs)}."
+        )
+        self.logger.info(
+            f"{self.log_prefix}: {message} Total indicator(s) shared: "
+            f"{shared}."
+        )
+        return self._build_push_result(
+            shared > 0 or not failed_iocs, message, failed_iocs, skipped_iocs
+        )
+
+    def _build_push_result(
+        self,
+        success: bool,
+        message: str,
+        failed_iocs: List[str],
+        skipped_iocs: List[str],
+    ) -> PushResult:
+        """Build the push result for the running CE version.
+
+        CE 7.0.0 has a skipped_iocs field. CE 6.1.0 does not and drops it
+        silently, so CE would mark skipped indicators as shared to
+        Cortex XDR. There they are reported as failed instead.
+
+        Args:
+            success (bool): Push success.
+            message (str): Result message.
+            failed_iocs (List[str]): Values Cortex XDR did not store.
+            skipped_iocs (List[str]): Values not sent (type not supported).
+
+        Returns:
+            PushResult: Push result.
+        """
+        fields = get_model_fields(PushResult)
+        result = {"success": success, "message": message}
+        if "skipped_iocs" in fields:
+            result["skipped_iocs"] = skipped_iocs
+        else:
+            failed_iocs = failed_iocs + skipped_iocs
+            if skipped_iocs:
+                self.logger.info(
+                    f"{self.log_prefix}: {len(skipped_iocs)} skipped "
+                    "indicator(s) are reported as failed, because this "
+                    "Cloud Exchange version can not mark them as skipped."
+                )
+        if "failed_iocs" in fields:
+            result["failed_iocs"] = failed_iocs
+        return PushResult(**result)
+
+    def _get_push_batch_size(self, parameters: Dict) -> int:
+        """Read the Batch Size action parameter.
+
+        Args:
+            parameters (Dict): Action parameters.
+
+        There is no upper limit, as in v1.0.0.
+
+        Returns:
+            int: Batch size, or the default when the value is not a
+                number greater than 0.
+        """
+        batch_size = self._to_int(parameters.get("batch_size"))
+        if batch_size is None or batch_size < 1:
+            return PUSH_BATCH_SIZE
+        return batch_size
+
+    def _build_push_rows(self, indicators) -> Tuple[List[Dict], List[str]]:
+        """Build insert_jsons rows, one per unique indicator value.
+
+        IPv6 and CIDR indicators are skipped: Cortex reports success
+        for them but stores nothing.
+
+        Args:
+            indicators: Indicators to share.
+
+        Returns:
+            Tuple[List[Dict], List[str]]: Rows and skipped values.
+        """
+        rows, skipped, seen = [], [], set()
+        for indicator in indicators or []:
+            if not indicator or indicator.value in seen:
+                continue
+            seen.add(indicator.value)
+            row = build_push_row(
+                indicator, INDICATOR_TO_CORTEX_TYPE.get(indicator.type)
+            )
+            if row is None:
+                skipped.append(indicator.value)
+            else:
+                rows.append(row)
+        if skipped:
+            self.logger.info(
+                f"{self.log_prefix}: Skipped {len(skipped)} indicator(s) "
+                f"because {PLATFORM_NAME} does not support their type "
+                "(for example IPv6 or CIDR)."
+            )
+        return rows, skipped
+
+    def _share_batch(self, batch: List[Dict], batch_number: int) -> List[str]:
+        """Share one batch. A failed batch is logged and skipped.
+
+        Args:
+            batch (List[Dict]): insert_jsons rows.
+            batch_number (int): Batch number.
+
+        Returns:
+            List[str]: Values that were not shared.
+        """
+        values = [row["indicator"] for row in batch]
+        self.logger.info(
+            f"{self.log_prefix}: Sharing {len(values)} indicator(s) in "
+            f"batch {batch_number} to {PLATFORM_NAME}."
+        )
+        try:
+            failed = self._push_batch(batch, batch_number)
+        except PaloAltoNetworksCortexXDRPluginException:
+            failed = values
+            self.logger.info(
+                f"{self.log_prefix}: Could not share batch {batch_number} "
+                f"to {PLATFORM_NAME}. Hence skipping this batch."
+            )
+        except Exception as error:
+            failed = values
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred while "
+                    f"sharing batch {batch_number} to {PLATFORM_NAME}. "
+                    f"Hence skipping this batch. Error: {error}"
+                ),
+                details=traceback.format_exc(),
+            )
+        self.logger.info(
+            f"{self.log_prefix}: Shared {len(values) - len(failed)} out of "
+            f"{len(values)} indicator(s) in batch {batch_number}. Failed: "
+            f"{len(failed)}."
+        )
+        return failed
+
+    def _push_batch(self, batch: List[Dict], batch_number: int) -> List[str]:
+        """Send one batch and read the result from the insert response.
+
+        Values listed in validation_errors count as failed; every other
+        value counts as shared. IPv6 and CIDR values, which Cortex drops
+        without an error, are skipped before this call.
+
+        Args:
+            batch (List[Dict]): insert_jsons rows.
+            batch_number (int): Batch number.
+
+        Returns:
+            List[str]: Values that Cortex rejected.
+        """
+        logger_msg = f"sharing batch {batch_number} to {PLATFORM_NAME}"
+        response = self.cortex_helper.api_helper(
+            logger_msg=logger_msg,
+            url=self.cortex_helper.build_url(
+                IOC_INSERT_ENDPOINT, self.configuration
+            ),
+            method="POST",
+            configuration=self.configuration,
+            json={"request_data": batch, "validate": True},
+            verify=self.ssl_validation,
+            proxies=self.proxy,
+        )
+        # A bare {"reply": true} means no validation errors.
+        reply = (
+            {}
+            if isinstance(response, dict) and response.get("reply") is True
+            else self._get_reply(response, logger_msg)
+        )
+        rejected = {
+            str(item.get("indicator", "")).lower()
+            for item in as_list(reply.get("validation_errors"))
+            if isinstance(item, dict)
+        }
+        if rejected:
+            self.logger.info(
+                f"{self.log_prefix}: {PLATFORM_NAME} rejected "
+                f"{len(rejected)} indicator(s) in batch {batch_number}."
+            )
+        return [
+            row["indicator"]
+            for row in batch
+            if row["indicator"].lower() in rejected
+        ]
+
+    # ------------------------------------------------------------------
+    # Actions
+    # ------------------------------------------------------------------
+
+    def get_actions(self) -> List[ActionWithoutParams]:
+        """Get the supported push actions.
+
+        Returns:
+            List[ActionWithoutParams]: Actions.
+        """
+        return [
+            ActionWithoutParams(
+                label=CREATE_IOCS_LABEL, value=CREATE_IOCS_ACTION
+            ),
+        ]
+
+    def get_action_fields(self, action: Action) -> List[Dict]:
+        """Get the fields of an action.
+
+        Args:
+            action (Action): Action.
+
+        Returns:
+            List[Dict]: Action fields.
+        """
+        if action.value != CREATE_IOCS_ACTION:
+            return []
+        return [
+            {
+                "label": "Batch Size",
+                "key": "batch_size",
+                "type": "number",
+                "default": PUSH_BATCH_SIZE,
+                "mandatory": True,
+                "description": (
+                    "Number of indicators to share in one API call. Value "
+                    "must be greater than 0."
+                ),
+            }
+        ]
+
+    def validate_action(self, action: Action) -> ValidationResult:
+        """Validate the action configuration.
+
+        Args:
+            action (Action): Action.
+
+        Returns:
+            ValidationResult: Validation result.
+        """
+        if action.value != CREATE_IOCS_ACTION:
+            err_msg = (
+                f"Unsupported action '{action.value}'. Supported action: "
+                f"{CREATE_IOCS_LABEL}."
+            )
+            return self._validation_error(
+                err_msg, "Select the Create IOCs action."
+            )
+        if result := self._validate_configuration_parameters(
+            field_name="Batch Size",
+            field_value=(action.parameters or {}).get("batch_size"),
+            field_type=int,
+            custom_validation_func=lambda value: value > 0,
+            custom_error_msg=(
+                "Invalid value provided for the action configuration "
+                "parameter 'Batch Size'. It must be greater than 0."
+            ),
+            parameter_type=ACTION_CONFIGURATION,
+        ):
+            return result
+        return ValidationResult(success=True, message="Validation successful.")
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
 
     def _validate_url(self, url: str) -> bool:
-        """Validate the URL using parsing.
+        """Check that a URL is an https URL with a host.
 
         Args:
-            url (str): Given URL.
+            url (str): URL.
 
         Returns:
-            bool: True or False { Valid or not Valid URL }.
+            bool: True when valid.
         """
         parsed_url = urlparse(url)
-        return parsed_url.scheme and parsed_url.netloc
+        return parsed_url.scheme == "https" and bool(parsed_url.netloc)
 
-    def validate(self, configuration) -> ValidationResult:
-        """Validate the Plugin configuration parameters.
+    def _get_validation_rules(self, configuration: Dict) -> List[Dict]:
+        """List the checks for every manifest parameter, in order.
+
+        "show_if" mirrors the manifest "condition": the Yes/No switches
+        that must all be Yes for the field to be shown and used.
 
         Args:
-            configuration (dict): Dict object having all the Plugin
-            configuration parameters.
+            configuration (Dict): Plugin configuration.
+
         Returns:
-            cte.plugin_base.ValidateResult: ValidateResult object with
-            success flag and message.
+            List[Dict]: Arguments for _validate_configuration_parameters.
         """
-        # Validate Base URL.
-        base_url = configuration.get("base_url", "").strip()
-        if not base_url:
-            err_msg = "Base URL is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
+        base_url, api_key_id, api_key, auth_method = (
+            self.cortex_helper.get_config_params(configuration)
+        )
+        day_range = {"min_value": MIN_DAYS, "max_value": MAX_DAYS}
+        pull_on = ("is_pull_required",)
+        return [
+            {"field_name": "Base URL", "field_value": base_url,
+             "field_type": str, "custom_validation_func": self._validate_url,
+             "custom_error_msg": INVALID_BASE_URL_MSG},
+            {"field_name": "API Key ID", "field_value": api_key_id,
+             "field_type": str},
+            {"field_name": "API Key", "field_value": api_key,
+             "field_type": str, "strip_value": False},
+            {"field_name": "Authentication Method", "field_value": auth_method,
+             "field_type": str, "allowed_values": AUTH_METHODS},
+            {"field_name": "Enable Polling",
+             "field_value": configuration.get("is_pull_required"),
+             "field_type": str, "allowed_values": YES_NO_CHOICES},
+            {"field_name": "Type of Threat data to pull", "show_if": pull_on,
+             "field_value": configuration.get("threat_data_type"),
+             "field_type": list, "allowed_values": THREAT_DATA_TYPES,
+             "removed_values": REMOVED_THREAT_DATA_TYPES,
+             "is_required": False},
+            {"field_name": "Case Domain", "show_if": pull_on,
+             "field_value": configuration.get("case_domain"),
+             "field_type": list, "allowed_values": CASE_DOMAINS,
+             "is_required": False},
+            {"field_name": "Case Status", "show_if": pull_on,
+             "field_value": configuration.get("case_status"),
+             "field_type": list, "allowed_values": CASE_STATUSES,
+             "is_required": False},
+            {"field_name": "Pull Only Malicious Artifacts", "show_if": pull_on,
+             "field_value": configuration.get("only_malicious"),
+             "field_type": str, "allowed_values": YES_NO_CHOICES},
+            {"field_name": "Severity", "show_if": pull_on,
+             "field_value": configuration.get("severity"),
+             "field_type": list, "allowed_values": SEVERITIES,
+             "is_required": False},
+            {"field_name": "Enable Tagging", "show_if": pull_on,
+             "field_value": configuration.get("enable_tagging"),
+             "field_type": str, "allowed_values": YES_NO_CHOICES},
+            {"field_name": "Retraction Interval (in days)",
+             "show_if": pull_on,
+             "field_value": configuration.get("retraction_interval"),
+             "field_type": int, "is_required": False, **day_range},
+            {"field_name": "Enable Push Retraction",
+             "field_value": configuration.get("enable_push_retraction"),
+             "field_type": str, "allowed_values": YES_NO_CHOICES},
+            {"field_name": "Initial Range (in days)", "show_if": pull_on,
+             "field_value": configuration.get("days"),
+             "field_type": int, **day_range},
+        ]
 
-        elif not (isinstance(base_url, str) and self._validate_url(base_url)):
-            err_msg = (
-                "Invalid Base URl provided in the configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
+    def validate(self, configuration: Dict) -> ValidationResult:
+        """Validate the plugin configuration.
 
-        # Validate API Key ID
-        api_key_id = configuration.get("api_key_id", "").strip()
-        if not api_key_id:
-            err_msg = "API Key ID is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
+        Every shown parameter is checked in manifest order. A field
+        hidden by its condition is not checked: the admin can not see it
+        to fix it, and the plugin does not use it. The API check runs
+        last.
 
-        elif not isinstance(api_key_id, str):
-            err_msg = (
-                "Invalid API Key ID provided "
-                "in the configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
+        Args:
+            configuration (Dict): Plugin configuration.
 
-        # Validate API Key
-        api_key = configuration.get("api_key")
-        if not api_key:
-            err_msg = "API Key is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        elif not isinstance(api_key, str):
-            err_msg = (
-                "Invalid API Key provided in the configuration parameters."
-            )
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate Authentication Method
-        auth_method = configuration.get("auth_method")
-        if not auth_method:
-            err_msg = (
-                "Authentication Method is a required configuration parameter."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-        elif auth_method not in ["standard", "advanced"]:
-            err_msg = (
-                "Invalid value provided in Authentication"
-                " Method configuration parameter. Allowed values are "
-                "Standard and Advanced."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate Enable Polling
-        is_pull_required = configuration.get("is_pull_required", "").strip()
-        if not is_pull_required:
-            err_msg = "Enable Polling is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-
-        elif is_pull_required not in [
-            "Yes",
-            "No",
-        ]:
-            err_msg = (
-                "Invalid value provided in Enable Polling configuration"
-                " parameter. Allowed values are Yes and No."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-
-        # Validate Type of Threat data to pull
-        threat_data_type = configuration.get("threat_data_type")
-        if not threat_data_type:
-            err_msg = (
-                "Type of Threat data to pull is a required "
-                "configuration parameter."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-        elif not (
-            all(
-                threat_type in ["sha256", "md5"]
-                for threat_type in threat_data_type
-            )
-        ):
-            err_msg = (
-                "Invalid value provided in the Type of Threat data to "
-                "pull configuration parameter. Allowed values are SHA256,"
-                " and MD5."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate Severity
-        severity = configuration.get("severity")
-        if not severity:
-            err_msg = "Severity is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-        elif not (
-            all(
-                severity_types
-                in ["informational", "low", "medium", "high", "critical"]
-                for severity_types in severity
-            )
-        ):
-            err_msg = (
-                "Invalid value provided in the Severity configuration "
-                "parameter. Allowed values are Informational, Low, Medium,"
-                " High, and Critical."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-
-        # Validate Enable tagging.
-        enable_tagging = configuration.get("enable_tagging")
-        if not enable_tagging:
-            err_msg = "Enable Tagging is a required configuration parameter."
-            self.logger.error(
-                message=f"{self.log_prefix}: {err_msg}",
-                details="Allowed values are 'Yes' and 'No'.",
-            )
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-        elif enable_tagging not in ["yes", "no"]:
-            err_msg = (
-                "Invalid value provided in Enable "
-                "Tagging configuration parameter."
-            )
-            self.logger.error(
-                message=f"{self.log_prefix}: {err_msg}",
-                details="Allowed values are 'Yes' and 'No'.",
-            )
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-
-        # Validate Initial Range
-        days = configuration.get("days")
-        if not days:
-            err_msg = "Initial Range is a required configuration parameter."
-            self.logger.error(
-                f"{self.log_prefix}: Validation error occurred. {err_msg}"
-            )
-            return ValidationResult(success=False, message=err_msg)
-        elif not isinstance(days, int) or days < 0:
-            err_msg = (
-                "Invalid Initial Range provided in configuration parameters."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-
+        Returns:
+            ValidationResult: Validation result.
+        """
+        for rule in self._get_validation_rules(configuration):
+            switches = rule.pop("show_if", ())
+            if not all(
+                self._is_yes(configuration.get(key)) for key in switches
+            ):
+                continue
+            if result := self._validate_configuration_parameters(**rule):
+                return result
         return self._validate_auth_params(configuration)
 
-    def _validate_auth_params(self, configuration) -> ValidationResult:
-        """Validate the authentication params with
-        Palo Alto Cortex XDR platform.
+    def _validation_error(
+        self, err_msg: str, resolution: str
+    ) -> ValidationResult:
+        """Log a validation error and build the failed result.
 
         Args:
-            configuration (dict): Configuration parameters dictionary.
+            err_msg (str): Error message (without the log prefix).
+            resolution (str): How to fix it.
+
         Returns:
-            ValidationResult: ValidationResult object having validation
-            results after making an API call.
+            ValidationResult: Failed result.
+        """
+        self.logger.error(
+            message=f"{self.log_prefix}: {VALIDATION_ERROR_PREFIX} {err_msg}",
+            resolution=resolution,
+        )
+        return ValidationResult(success=False, message=err_msg)
+
+    @staticmethod
+    def _is_valid_type(field_value, field_type: type) -> bool:
+        """Check the type of a parameter value.
+
+        Args:
+            field_value: Value.
+            field_type (type): Expected type (str, int or list).
+
+        Returns:
+            bool: True when the type is right.
+        """
+        if field_type is int:
+            return isinstance(field_value, int) and not isinstance(
+                field_value, bool
+            )
+        if field_type is list:
+            return isinstance(field_value, list) and all(
+                isinstance(item, str) for item in field_value
+            )
+        return isinstance(field_value, field_type)
+
+    def _validate_configuration_parameters(
+        self,
+        field_name: str,
+        field_value,
+        field_type: type,
+        is_required: bool = True,
+        allowed_values: Dict = None,
+        removed_values: Dict = None,
+        min_value: int = None,
+        max_value: int = None,
+        custom_validation_func: Callable = None,
+        custom_error_msg: str = None,
+        strip_value: bool = True,
+        parameter_type: str = CONFIGURATION,
+    ) -> Optional[ValidationResult]:
+        """Validate one configuration or action parameter.
+
+        Args:
+            field_name (str): Parameter label.
+            field_value: Parameter value.
+            field_type (type): Expected type (str, int or list).
+            is_required (bool): True when the value is mandatory.
+            allowed_values (Dict): Allowed values (value: label).
+            removed_values (Dict): Values no longer supported (value:
+                reason).
+            min_value (int): Lowest allowed number.
+            max_value (int): Highest allowed number.
+            custom_validation_func (Callable): Extra check.
+            custom_error_msg (str): Message when the extra check fails.
+            strip_value (bool): False for secrets, which are never
+                stripped.
+            parameter_type (str): "configuration" or
+                "action configuration".
+
+        Returns:
+            Optional[ValidationResult]: Failed result, or None when valid.
+        """
+        if strip_value and isinstance(field_value, str):
+            field_value = field_value.strip()
+        if field_value is None or field_value in ("", []):
+            if not is_required:
+                return None
+            return self._validation_error(
+                REQUIRED_FIELD_MSG.format(field_name, parameter_type),
+                f"Provide a value for '{field_name}'.",
+            )
+        invalid_msg = INVALID_VALUE_MSG.format(parameter_type, field_name)
+        if not self._is_valid_type(field_value, field_type):
+            return self._validation_error(
+                invalid_msg, f"Provide a valid value for '{field_name}'."
+            )
+        if field_type is int and min_value is not None and not (
+            min_value <= field_value <= max_value
+        ):
+            return self._validation_error(
+                INVALID_RANGE_MSG.format(
+                    parameter_type, field_name, min_value, max_value
+                ),
+                f"Use a value from {min_value} to {max_value}.",
+            )
+        values = field_value if field_type is list else [field_value]
+        for value in values:
+            if removed_values and value in removed_values:
+                return self._validation_error(
+                    f"{invalid_msg} {removed_values[value]}",
+                    f"Remove '{value}' from '{field_name}'.",
+                )
+            if allowed_values and not self._is_allowed(value, allowed_values):
+                return self._validation_error(
+                    INVALID_CHOICE_MSG.format(
+                        parameter_type,
+                        field_name,
+                        ", ".join(allowed_values.values()),
+                    ),
+                    f"Select '{field_name}' from the allowed values.",
+                )
+        if custom_validation_func and not custom_validation_func(field_value):
+            return self._validation_error(
+                custom_error_msg or invalid_msg,
+                f"Provide a valid value for '{field_name}'.",
+            )
+        return None
+
+    @staticmethod
+    def _is_allowed(value: str, allowed_values: Dict) -> bool:
+        """Check a choice value. Yes/No values ignore case.
+
+        Args:
+            value (str): Value.
+            allowed_values (Dict): Allowed values.
+
+        Returns:
+            bool: True when allowed.
+        """
+        if allowed_values is YES_NO_CHOICES:
+            return value.strip().lower() in allowed_values
+        return value in allowed_values
+
+    def _validate_auth_params(self, configuration: Dict) -> ValidationResult:
+        """Check the credentials with one small case/search call.
+
+        Args:
+            configuration (Dict): Plugin configuration.
+
+        Returns:
+            ValidationResult: Validation result.
         """
         try:
-            self.logger.debug(
-                f"{self.log_prefix}: Validating auth credentials."
-            )
-            base_url = configuration.get("base_url", "").strip().strip("/")
-            headers = self._authorize_request(configuration=configuration)
-            payload = json.dumps(
-                {
+            self.cortex_helper.api_helper(
+                logger_msg=f"validating connectivity with {PLATFORM_NAME}",
+                url=self.cortex_helper.build_url(
+                    CASE_SEARCH_ENDPOINT, configuration
+                ),
+                method="POST",
+                configuration=configuration,
+                json={
                     "request_data": {
                         "filters": [],
                         "search_from": 0,
                         "search_to": 1,
                     }
-                }
-            )
-            url = f"{base_url}/public_api/v1/alerts/get_alerts_multi_events/"  # noqa
-            logger_msg = "validating auth credentials"
-            response = self.palo_alto_cortex_helper.api_helper(
-                url=url,
-                method="POST",
-                headers=headers,
-                data=payload,
-                proxies=self.proxy,
+                },
                 verify=self.ssl_validation,
-                is_handle_error_required=False,
-                logger_msg=logger_msg,
+                proxies=self.proxy,
+                is_validation=True,
             )
-            if response.status_code == 200:
-                self.logger.debug(
-                    f"{self.log_prefix}: Successfully validated"
-                    " auth credentials and plugin configuration."
-                )
-                return ValidationResult(
-                    success=True,
-                    message=(
-                        "Validation successful for"
-                        f" {PLUGIN_NAME} plugin configuration."
-                    ),
-                )
-            elif response.status_code == 400:
-                err_msg = (
-                    "Received exit code 400. Resource not found. Verify"
-                    " FQDN Key provided in the configuration parameters."
-                )
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg}",
-                    details=str(response.text),
-                )
-                return ValidationResult(
-                    success=False,
-                    message=err_msg,
-                )
-            elif response.status_code == 401:
-                err_msg = (
-                    "Received exit code 401, Unauthorized access. "
-                    "Verify API Key, API Key ID and Authentication Method "
-                    "provided in the configuration parameters."
-                )
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg}",
-                    details=str(response.text),
-                )
-                return ValidationResult(
-                    success=False,
-                    message=err_msg,
-                )
-            elif response.status_code == 403:
-                err_msg = (
-                    "Received exit code 403, Forbidden access. "
-                    "Verify API Key provided in the configuration parameters."
-                )
-                self.logger.error(
-                    message=f"{self.log_prefix}: {err_msg}",
-                    details=str(response.text),
-                )
-                return ValidationResult(
-                    success=False,
-                    message=err_msg,
-                )
-            self.palo_alto_cortex_helper.handle_error(
-                resp=response, logger_msg=logger_msg
-            )
-        except PaloAltoCortexNetworksXDRPluginException as exp:
-            err_msg = f"Validation error occurred. Error: {exp}"
+        except PaloAltoNetworksCortexXDRPluginException as error:
+            return ValidationResult(success=False, message=str(error))
+        except Exception as error:
             self.logger.error(
-                message=f"{self.log_prefix}: {err_msg}",
-                details=str(traceback.format_exc()),
-            )
-            return ValidationResult(success=False, message=str(exp))
-        except Exception as exp:
-            err_msg = "Unexpected validation error occurred."
-            self.logger.error(
-                message=f"{self.log_prefix}: {err_msg} Error: {exp}",
-                details=str(traceback.format_exc()),
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred while "
+                    f"validating connectivity with {PLATFORM_NAME}. "
+                    f"Error: {error}"
+                ),
+                details=traceback.format_exc(),
             )
             return ValidationResult(
                 success=False,
-                message=f"{err_msg} Check logs for more details.",
+                message="Unexpected error occurred. Check logs for details.",
             )
-
-    def _authorize_request(self, configuration: Dict) -> Dict:
-        """Authorize request on the basis of Authentication Method.
-
-        Args:
-            configuration(Dict): Configuration parameters.
-
-        Returns:
-            Dict: Dictionary containing authorization headers.
-        """
-        headers = {"Content-Type": "application/json"}
-        auth_method = configuration.get("auth_method")
-        api_key = configuration.get("api_key")
-        api_key_id = configuration.get("api_key_id")
-        if auth_method == "standard":
-            headers.update(
-                {"x-xdr-auth-id": str(api_key_id), "Authorization": api_key}
-            )
-            return headers
-        elif auth_method == "advanced":
-            # Generate a 64 bytes random string
-            nonce = "".join(
-                [
-                    secrets.choice(string.ascii_letters + string.digits)
-                    for _ in range(64)
-                ]
-            )
-            # Get the current timestamp as milliseconds.
-            timestamp = (
-                int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-                * 1000
-            )
-            # Generate the auth key:
-            auth_key = "%s%s%s" % (api_key, nonce, timestamp)
-            # Convert to bytes object
-            auth_key = auth_key.encode("utf-8")
-            # Calculate sha256:
-            api_key_hash = hashlib.sha256(auth_key).hexdigest()
-            headers.update(
-                {
-                    "x-xdr-timestamp": str(timestamp),
-                    "x-xdr-nonce": nonce,
-                    "x-xdr-auth-id": str(api_key_id),
-                    "Authorization": api_key_hash,
-                }
-            )
-            return headers
-        else:
-            err_msg = (
-                "Invalid Authentication Method found "
-                "in the configuration parameters."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            raise PaloAltoCortexNetworksXDRPluginException(err_msg)
-
-    def get_actions(self):
-        """Get available actions."""
-        return [
-            ActionWithoutParams(label="Create IOCs", value="create_iocs"),
-        ]
-
-    def validate_action(self, action: Action):
-        """Validate Palo Alto Cortex XDR Action Configuration."""
-        if action.value not in ["create_iocs"]:
-            err_msg = "Invalid action provided in action configuration."
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(
-                success=False,
-                message=err_msg,
-            )
-
-        batch_size = action.parameters.get("batch_size")
-        if not batch_size:
-            err_msg = (
-                "Batch Size is a required action configuration parameter."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-        elif not isinstance(batch_size, int):
-            err_msg = (
-                "Invalid value provided in Batch Size action"
-                " configuration parameter. Batch Size should "
-                "be positive integer value."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
-        elif int(batch_size) <= 0:
-            err_msg = (
-                "Batch Size should be an integer value " "greater than 0."
-            )
-            self.logger.error(f"{self.log_prefix}: {err_msg}")
-            return ValidationResult(success=False, message=err_msg)
+        self.logger.debug(
+            f"{self.log_prefix}: Validation completed successfully."
+        )
         return ValidationResult(success=True, message="Validation successful.")
 
-    def get_action_fields(self, action: Action):
-        """Get fields required for an action."""
-        if action.value == "create_iocs":
-            return [
-                {
-                    "label": "Batch Size",
-                    "key": "batch_size",
-                    "type": "number",
-                    "default": DEFAULT_BATCH_SIZE,
-                    "mandatory": True,
-                    "description": (
-                        "Number of Threat IoCs to push in one API call."
+    # ------------------------------------------------------------------
+    # Pull retraction
+    # ------------------------------------------------------------------
+
+    def get_modified_indicators(self, source_indicators) -> Iterator:
+        """Find pulled indicators that Cortex XDR no longer supports.
+
+        The cases updated within Retraction Interval are read again with
+        the same case filters as the pull. A value that none of those
+        cases still holds is retracted.
+
+        Args:
+            source_indicators: Batches of indicators from CE.
+
+        Yields:
+            Tuple[List[str], bool]: Values to retract, and True when
+                retraction is turned off.
+        """
+        self._set_retraction_prefix()
+        interval = self._get_pull_retraction_interval()
+        if interval is None:
+            yield [], True
+            return
+        start_ms = now_epoch_ms() - interval * MS_PER_DAY
+        try:
+            window_values = self._get_retraction_window_values(start_ms)
+        except Exception as error:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Could not read cases from "
+                    f"{PLATFORM_NAME} for retraction. No indicator(s) will "
+                    f"be retracted in this cycle. Error: {error}"
+                ),
+                details=traceback.format_exc(),
+            )
+            return
+        total_retracted = 0
+        for batch_number, source_list in enumerate(source_indicators, 1):
+            retract = self._get_retracted_values(
+                source_list, window_values, batch_number
+            )
+            if retract:
+                total_retracted += len(retract)
+                yield retract, False
+        self.logger.info(
+            f"{self.log_prefix}: {total_retracted} indicator(s) will be "
+            f"marked as retracted in total for {PLATFORM_NAME}."
+        )
+
+    def _get_pull_retraction_interval(self) -> Optional[int]:
+        """Read the pull retraction settings.
+
+        Returns:
+            Optional[int]: Interval in days, or None when pull
+                retraction is off or the interval is not set.
+        """
+        if not self._is_yes(self.configuration.get("is_pull_required")):
+            # Retraction Interval is hidden while polling is off, so a
+            # stored value must not keep retracting.
+            self.logger.info(
+                f"{self.log_prefix}: Polling is disabled in the "
+                "configuration. Skipping retraction of indicator(s)."
+            )
+            return None
+        interval = self._to_int(self.configuration.get("retraction_interval"))
+        if interval is None or not MIN_DAYS <= interval <= MAX_DAYS:
+            self.logger.info(
+                f"{self.log_prefix}: Retraction Interval is not set for the "
+                f"configuration '{self.config_name}'. Skipping retraction "
+                "of indicator(s)."
+            )
+            return None
+        return interval
+
+    def _get_retraction_window_values(self, start_ms: int) -> Set[str]:
+        """Collect every value held by matching cases in the window.
+
+        Args:
+            start_ms (int): Window start in epoch ms.
+
+        Returns:
+            Set[str]: Lowercase indicator values.
+        """
+        values = set()
+        for page_values in self._pull(
+            is_retraction=True, retraction_start_ms=start_ms
+        ):
+            values.update(page_values)
+        self.logger.info(
+            f"{self.log_prefix}: Found {len(values)} unique indicator(s) in "
+            f"matching cases on {PLATFORM_NAME} in the retraction window."
+        )
+        return values
+
+    def _get_retracted_values(
+        self,
+        source_list,
+        window_values: Set[str],
+        batch_number: int,
+    ) -> List[str]:
+        """Pick the values of one CE batch to retract.
+
+        The values of the batch minus the values found in the window are
+        retracted. Types this version can not pull (MD5 from v1.0.0) are
+        never retracted, because no case can hold them.
+
+        Args:
+            source_list: Indicators from CE.
+            window_values (Set[str]): Lowercase values found in the
+                window.
+            batch_number (int): Batch number, for logs.
+
+        Returns:
+            List[str]: Values to retract.
+        """
+        values, not_checked = {}, set()
+        for ioc in source_list or []:
+            if not ioc:
+                continue
+            if ioc.type not in PULLABLE_INDICATOR_TYPES:
+                not_checked.add(ioc.value)
+            else:
+                values.setdefault(ioc.value, None)
+        # Values are compared in lowercase: window values are lowercase.
+        retract = [
+            value
+            for value in values
+            if str(value).strip().lower() not in window_values
+        ]
+        self.logger.info(
+            f"{self.log_prefix}: {len(retract)} indicator(s) will be marked "
+            f"as retracted from {len(values)} total indicator(s) checked "
+            f"in batch {batch_number}. Kept because a matching case still "
+            f"holds them: {len(values) - len(retract)}. Not checked "
+            f"(type that can not be pulled): {len(not_checked)}."
+        )
+        return retract
+
+    # ------------------------------------------------------------------
+    # Push retraction
+    # ------------------------------------------------------------------
+
+    def retract_indicators(
+        self, retracted_indicators_lists, list_action_dict: List[Action]
+    ) -> Iterator[ValidationResult]:
+        """Delete retracted indicators from Cortex XDR IOC rules.
+
+        Args:
+            retracted_indicators_lists: Batches of indicators to delete.
+            list_action_dict (List[Action]): Actions of the rule.
+
+        Yields:
+            ValidationResult: One result per batch. success is False only
+                when no value of the batch could be deleted. CE stops at
+                the first False and marks every retraction of the source
+                as failed for good, so a batch that partly worked must not
+                end the run.
+        """
+        self._set_retraction_prefix()
+        if not self._is_yes(
+            self.configuration.get("enable_push_retraction", "No")
+        ):
+            message = (
+                "Push retraction is disabled in the configuration. "
+                f"Skipping retraction of indicator(s) from {PLATFORM_NAME}."
+            )
+            self.logger.info(f"{self.log_prefix}: {message}")
+            yield ValidationResult(
+                success=False, disabled=True, message=message
+            )
+            return
+        self.logger.info(
+            f"{self.log_prefix}: Starting retraction of indicator(s) from "
+            f"{PLATFORM_NAME}."
+        )
+        for batch_number, batch in enumerate(retracted_indicators_lists, 1):
+            values, skipped = self._get_deletable_values(batch)
+            deleted, failed_values = self._delete_iocs(values, batch_number)
+            failed = len(failed_values)
+            message = (
+                f"Retracted {deleted} indicator(s) and failed to retract "
+                f"{failed} indicator(s) out of {len(values)} in batch "
+                f"{batch_number} from {PLATFORM_NAME}. Not found: "
+                f"{len(values) - deleted - failed}. Skipped (type not "
+                f"supported): {skipped}."
+            )
+            self.logger.info(f"{self.log_prefix}: {message}")
+            if failed_values:
+                self.logger.error(
+                    message=(
+                        f"{self.log_prefix}: Could not retract {failed} "
+                        f"indicator(s) in batch {batch_number} from "
+                        f"{PLATFORM_NAME}. Their IOC rules may still be "
+                        "active. The values are listed in the details."
                     ),
+                    details=f"Values not retracted: {failed_values}",
+                )
+            yield ValidationResult(
+                success=not values or failed < len(values),
+                message=message,
+            )
+
+    @staticmethod
+    def _get_deletable_values(batch) -> Tuple[List[str], int]:
+        """Get the unique values of a batch that Cortex can hold.
+
+        Args:
+            batch: Indicators.
+
+        Returns:
+            Tuple[List[str], int]: Values and the skipped count.
+        """
+        values, skipped = [], set()
+        for ioc in batch or []:
+            if not ioc:
+                continue
+            if ioc.type in INDICATOR_TO_CORTEX_TYPE:
+                values.append(ioc.value)
+            else:
+                skipped.add(ioc.value)
+        return unique_values(values), len(skipped)
+
+    def _delete_iocs(
+        self, values: List[str], batch_number: int
+    ) -> Tuple[int, List[str]]:
+        """Delete IOC rules by value, at most 100 values per call.
+
+        Args:
+            values (List[str]): Values to delete.
+            batch_number (int): Batch number, for logs.
+
+        Returns:
+            Tuple[int, List[str]]: Deleted rule count and the values whose
+                delete call failed.
+        """
+        deleted, failed = 0, []
+        url = self.cortex_helper.build_url(
+            IOC_DELETE_ENDPOINT, self.configuration
+        )
+        for part, chunk in enumerate(
+            chunk_list(values, DELETE_BATCH_SIZE), start=1
+        ):
+            body = {
+                "request_data": {
+                    "filters": [
+                        {
+                            "field": "indicator",
+                            "operator": "IN",
+                            "value": chunk,
+                        }
+                    ]
                 }
-            ]
-        else:
-            return []
+            }
+            try:
+                response = self.cortex_helper.api_helper(
+                    logger_msg=(
+                        f"deleting part {part} of batch {batch_number} from "
+                        f"{PLATFORM_NAME}"
+                    ),
+                    url=url,
+                    method="POST",
+                    configuration=self.configuration,
+                    json=body,
+                    verify=self.ssl_validation,
+                    proxies=self.proxy,
+                    is_retraction=True,
+                )
+                deleted += min(
+                    self._to_int(
+                        (response or {}).get("objects_count")
+                        if isinstance(response, dict)
+                        else 0
+                    )
+                    or 0,
+                    len(chunk),
+                )
+            except PaloAltoNetworksCortexXDRPluginException:
+                failed.extend(chunk)
+            except Exception as error:
+                failed.extend(chunk)
+                self.logger.error(
+                    message=(
+                        f"{self.log_prefix}: Unexpected error occurred while "
+                        f"deleting part {part} of batch {batch_number} from "
+                        f"{PLATFORM_NAME}. Error: {error}"
+                    ),
+                    details=traceback.format_exc(),
+                )
+        return deleted, failed

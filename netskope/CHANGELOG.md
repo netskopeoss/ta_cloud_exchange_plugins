@@ -1,3 +1,21 @@
+# 2.7.0 (Requires minimum Cloud Exchange version 7.0.0 and minimum Netskope Provider version 1.6.2)
+## Added
+- Added support for 'Add to Network Profile' action.
+- Added the 'Sanitize Protocol' option to the 'Add to Destination Profile' action to remove the protocol and the trailing '/' from URL indicators before sharing.
+- Added action parameters to set the sharing limits of every action to match the Netskope Tenant.
+
+## Changed
+- Updated Destination Profile sharing to stop when the Netskope Tenant reports that a limit is reached.
+- Optimized the 'Add to Destination Profile' action to add up to 10 MB of indicators to an existing profile with a single PATCH request, followed by batches of 10 indicators for the rest, instead of sending all of them in batches of 10 indicators.
+- Updated the wait after an API rate limit (429) response to use the reset time sent by the Netskope Tenant.
+
+## Fixed
+- Fixed DNS Profile sharing sending domains that are already in the profile again.
+- Fixed Destination Profile sharing sending IPv6 CIDR indicators, which the Netskope Tenant does not accept. They are now skipped, like IPv6 addresses.
+- Fixed the Destination Profile sharing log counting the values of a new profile twice, as shared and as already in the profile.
+- Fixed the error log of a refused Destination Profile create to show the status code, the Netskope Tenant's answer and a resolution.
+- Fixed indicators not being tagged 'Invalid host' and 'Unshared' when the Netskope Tenant refuses every value of a new Destination Profile.
+
 # 2.6.0 (Required minimum CE version for this is 7.0.0)
 ## Added
 - Added support for prefixing CIDR IOCs and RANGE IOCs when sharing them to the destination profile.

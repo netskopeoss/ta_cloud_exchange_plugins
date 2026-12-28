@@ -54,8 +54,6 @@ DESTINATION_PROFILE_EXACT_MATCH_PATTERN = (
     r'(?:'
         r'CIDR:(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)/(?:[0-9]|[12][0-9]|3[0-2])(?::[0-9]{1,5})?(?://[^\s]*|/[^\s]*|\?[^\s]*)?'  # noqa IPv4 CIDR
         r'|'
-        r'CIDR:[0-9a-fA-F:]{2,39}/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[0-9])'  # noqa IPv6 CIDR
-        r'|'
         r'RANGE:(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)-(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?::[0-9]{1,5})?(?://[^\s]*|/[^\s]*|\?[^\s]*)?'  # noqa
         r'|'
         r'(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?::[0-9]{1,5})?(?://[^\s]*|/[^\s]*|\?[^\s]*)?'  # noqa
@@ -77,6 +75,7 @@ URLS = {
     "V2_URL_LIST_REPLACE": "{}/api/v2/policy/urllist/{}/replace",
     "V2_URL_LIST_APPEND": "{}/api/v2/policy/urllist/{}/append",
     "V2_DESTINATION_PROFILE": "{}/api/v2/profiles/destinations",
+    "V2_DESTINATION_PROFILE_BY_ID": "{}/api/v2/profiles/destinations/{}",
     "V2_DESTINATION_PROFILE_VALUES": (
         "{}/api/v2/profiles/destinations/{}/values"
     ),
@@ -89,10 +88,13 @@ URLS = {
     "V2_PRIVATE_APP_PATCH": "{}/api/v2/steering/apps/private/{}",
     "V2_PUBLISHER": "{}/api/v2/infrastructure/publishers",
     "V2_RETROHUNT_HASH_INFO": "{}/api/v2/nsiq/retrohunt/ioc/getinfo",
+    "V2_NETWORK_PROFILE": "{}/api/v2/profiles/networks",
+    "V2_NETWORK_PROFILE_BY_ID": "{}/api/v2/profiles/networks/{}",
+    "V2_NETWORK_PROFILE_DEPLOY": "{}/api/v2/profiles/networks/deploy",
 }
 MODULE_NAME = "CTE"
 PLUGIN_NAME = "Netskope Threat Exchange"
-PLUGIN_VERSION = "2.6.0"
+PLUGIN_VERSION = "2.7.0"
 BYTES_TO_MB = 1024 * 1024
 # Retraction Constant
 RETRACTION = "Retraction"
@@ -112,12 +114,109 @@ DNS_PROFILE_PAYLOAD_LIMIT = 16 * 1024 * 1024
 # below the empirically proven-good size leaves room for any small
 # client/server byte-counting variance without giving up capacity.
 DNS_PROFILE_PAYLOAD_SAFETY_BUFFER = 1024
-DESTINATION_PROFILE_BATCH_SIZE = 10
+# The DNS Profile Size action parameter (in MB) can only be lowered below
+# this maximum, because the limit is the API request body size.
+DEFAULT_DNS_PROFILE_SIZE_MB = DNS_PROFILE_PAYLOAD_LIMIT // BYTES_TO_MB
+MAX_DNS_PROFILE_SIZE_MB = DEFAULT_DNS_PROFILE_SIZE_MB
 
-# Destination Profile Limits
-DESTINATION_PROFILE_EXACT_TOTAL_LIMIT = 300000  # Total across all exact-type profiles
-DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT = 100000  # Per exact-type profile
-DESTINATION_PROFILE_REGEX_TOTAL_LIMIT = 1000  # Total across all regex-type profiles
+# Destination profile request body limit, for the create (POST) and the
+# PATCH of one profile (by id): 10 MiB (413 above it). The profile itself
+# holds about 10.4 million characters of values; the tenant refuses more
+# with a limit error (403).
+DESTINATION_PROFILE_PAYLOAD_LIMIT = 10 * 1024 * 1024
+DESTINATION_PROFILE_PAYLOAD_SAFETY_BUFFER = 1024
+# The destination profile values endpoint takes at most this many values
+# in one append/remove call.
+DESTINATION_PROFILE_VALUES_PER_APPEND = 10
+
+# Default limits. Each one can be changed by the user in the action
+# parameters, because Netskope can change them for a tenant.
+DEFAULT_URL_LIST_COUNT_LIMIT = MAX_PUSH_INDICATORS
+# URL List retraction writes the list again without the retracted values.
+# It uses the URL List maximum, never the action's limits.
+MAX_URL_LIST_RETRACTION_SIZE_MB = 7
+DEFAULT_FILE_HASH_COUNT_LIMIT = MAX_PUSH_INDICATORS
+DEFAULT_PRIVATE_APP_HOST_LIMIT = MAX_PUSH_HOSTS
+DESTINATION_PROFILE_EXACT_TOTAL_LIMIT = 300000  # All profiles, Exact and RegEx
+DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT = 100000  # One exact profile
+DESTINATION_PROFILE_REGEX_TOTAL_LIMIT = 1000  # All regex-type profiles
+NETWORK_PROFILE_PER_PROFILE_LIMIT = 20000  # One network profile
+NETWORK_PROFILE_TENANT_TOTAL_LIMIT = 300000  # All network profiles
+
+# Network Profile (Add to Network Profile action).
+# The number of network profiles a tenant can hold is not checked by the
+# plugin. The tenant refuses the create when it is reached, and the
+# roll-over stops there.
+MAX_NETWORK_PROFILE_NAME_LENGTH = 150
+# Roll-over profiles are named "<name> 2", "<name> 3" ... A name must leave
+# room for this many characters (a space and up to 3 digits).
+NETWORK_PROFILE_ROLL_OVER_SUFFIX_LENGTH = 4
+# 'Skip Excess IPs' values.
+SKIP_EXCESS_IPS_OPTIONS = {"Yes": "Yes", "No": "No"}
+# Phrases in an error body that mean the tenant refused because it already
+# has its most network profiles (not because a profile has too many
+# values). Matched in lower case with re.search.
+NETWORK_PROFILE_COUNT_ERROR_PATTERNS = [
+    r"more than\s+\d+\s+(?:\w+\s+)?profiles\b",
+    r"\bprofiles\s+in\s+a\s+tenant\b",
+    r"\bnumber\s+of\s+(?:\w+\s+)?profiles\b",
+]
+MAX_NETWORK_PROFILE_DESC_LENGTH = 200
+NETWORK_PROFILE_NAME_FORBIDDEN_CHARS = ['"', ";"]
+# Longest value (address, CIDR, range or comment) a profile accepts.
+MAX_NETWORK_PROFILE_VALUE_LENGTH = 80
+# Create/by-id request body limit, with a safety buffer.
+NETWORK_PROFILE_PAYLOAD_LIMIT = 10 * 1024 * 1024
+NETWORK_PROFILE_PAYLOAD_SAFETY_BUFFER = 1024
+# Status of a network profile that is staged for deletion. Never write to
+# or deploy such a profile: deploying it applies the delete.
+NETWORK_PROFILE_STATUS_PENDING_DELETE = "pending-delete"
+# A value that starts with one of these is a comment. It matches no
+# traffic, but it still uses a value slot on the profile.
+NETWORK_PROFILE_COMMENT_PREFIXES = ("#", ";")
+# Written to a profile that a retraction would leave empty. It is a
+# comment, so the profile matches no traffic.
+NETWORK_PROFILE_EMPTY_PLACEHOLDER = "# Empty Profile"
+
+# Words in an API error body that mean a tenant limit was reached. Matched
+# in lower case.
+LIMIT_ERROR_MARKERS = [
+    "maximum number",
+    "limit exceeded",
+    "limit has been reached",
+    "limit reached",
+    "profile limit",
+    "cannot have more than",
+]
+
+# Sanitize Protocol (Destination Profile action). The keys are the stored
+# values, the values are the labels shown in the UI.
+SANITIZE_PROTOCOL_ANY = "any"
+SANITIZE_PROTOCOL_CUSTOM = "custom"
+SANITIZE_PROTOCOL_OPTIONS = {
+    "http": "HTTP",
+    "https": "HTTPS",
+    "ftp": "FTP",
+    "ftps": "FTPS",
+    "sftp": "SFTP",
+    "ws": "WS",
+    "wss": "WSS",
+    "ssh": "SSH",
+    "telnet": "TELNET",
+    "ldap": "LDAP",
+    "ldaps": "LDAPS",
+    "smb": "SMB",
+    "rdp": "RDP",
+    SANITIZE_PROTOCOL_ANY: "Any",
+    SANITIZE_PROTOCOL_CUSTOM: "Custom Protocol",
+}
+# URL scheme grammar (RFC 3986): a letter, then letters, digits, "+", "." or
+# "-". Used to validate custom protocol names.
+REGEX_FOR_URL_SCHEME = r"^[A-Za-z][A-Za-z0-9+.\-]*$"
+# "Any" option: a protocol of any name at the start of the value, followed
+# by "://". The name follows the URL scheme grammar above, so a "://" later
+# in the value (for example in a query string) is never matched.
+REGEX_FOR_ANY_PROTOCOL_PREFIX = r"^[A-Za-z][A-Za-z0-9+.\-]*://"
 
 DUPLICATE_FILE_HASH_REQUEST = "Duplicate request, no change in file hashes"
 PENDING_CHANGES_DETECTED = (

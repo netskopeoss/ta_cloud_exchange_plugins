@@ -39,14 +39,16 @@ class CrowdStrikeNGSIEMException(Exception):
     pass
 
 
-class Error(Exception):
-    """Base class for exceptions in this module."""
+class CrowdStrikeNGSIEMRequestRejectedException(CrowdStrikeNGSIEMException):
+    """Raised when CrowdStrike Next-Gen SIEM rejects the content of a
+    request (HTTP 400 or 413) while ingesting data.
+    """
 
     pass
 
 
-class MappingValidationError(Error):
-    """Exception raised when validation fails for
+class MappingValidationError(Exception):
+    """Exception raised when validation fails for the
     CrowdStrike Next-Gen SIEM mappings file.
 
     :attribute: message -- explanation of the error
@@ -54,26 +56,5 @@ class MappingValidationError(Error):
 
     def __init__(self, message):
         """Initialize."""
-        self.message = message
-
-
-class FieldNotFoundError(Exception):
-    """Exception raised when mapped field is not found in
-    Netskope response.
-
-    Attributes:
-        message -- explanation of the error
-    """
-
-    def __init__(self, message):
-        """Initialize."""
-        self.message = message
-
-
-class MaxRetriesExceededError(Error):
-    """Exception raised when maximum number of retries exceeded
-    while pulling data from Netskope."""
-
-    def __init__(self, message):
-        """Initialize."""
+        super().__init__(message)
         self.message = message

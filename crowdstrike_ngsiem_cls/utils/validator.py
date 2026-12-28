@@ -33,9 +33,12 @@ CrowdStrike Next-Gen SIEM Validator.
 """
 
 import traceback
+from urllib.parse import urlparse
 
 from jsonschema import validate
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+
+from . import constants as CONST
 
 
 class CrowdStrikeNGSIEMValidator(object):
@@ -51,36 +54,72 @@ class CrowdStrikeNGSIEMValidator(object):
         super().__init__()
         self.logger = logger
         self.log_prefix = log_prefix
+        self.error = ""
 
-    def validate_mappings(self, mappings):
-        """Read the given mapping string and validates its schema.
+    @staticmethod
+    def validate_url(url: str) -> bool:
+        """Return True for a HEC JSON endpoint URL.
+
+        The URL must have a scheme and a host, and its path must be exactly
+        the HEC JSON endpoint (/services/collector); the raw endpoint is not
+        supported. Anything else, such as the scheme, is left to the
+        response of the API.
+
+        Args:
+            url (str): API URL.
 
         Returns:
-            bool: True or False
+            bool: True when the URL is valid.
         """
-        # schema for mappings
-        schema = {
-            "type": "object",
-            "properties": {
-                "taxonomy": {
-                    "type": "object",
-                    "properties": {"json": {"type": "object"}},
-                    "anyOf": [{"required": ["json"]}],
-                }
-            },
-            "required": ["taxonomy"],
-        }
-
-        # If no exception is raised by validate(), the instance is valid.
         try:
-            validate(instance=mappings, schema=schema)
+            parsed = urlparse(url)
+        except ValueError:
+            return False
+        path = parsed.path.rstrip("/").lower()
+        return (
+            bool(parsed.scheme.strip())
+            and bool(parsed.netloc.strip())
+            and path == CONST.HEC_PATH
+        )
+
+    @staticmethod
+    def is_known_host(url: str) -> bool:
+        """Return True when the host is a CrowdStrike domain.
+
+        Args:
+            url (str): API URL.
+
+        Returns:
+            bool: True for a host ending with .crowdstrike.com.
+        """
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except ValueError:
+            return False
+        return host.endswith(CONST.CROWDSTRIKE_DOMAIN)
+
+    def validate_mappings(self, mappings):
+        """Validate the given mapping against the mapping schema.
+
+        Args:
+            mappings (dict): Parsed mapping.
+
+        Returns:
+            bool: True or False. The error is kept in ``self.error``.
+        """
+        try:
+            validate(instance=mappings, schema=CONST.MAPPING_SCHEMA)
             return True
         except JsonSchemaValidationError as err:
+            self.error = err.message
             self.logger.error(
-                message=(
-                    "{}: Error occurred while validating Mapping String. "
-                    "Error: {}".format(self.log_prefix, err)
+                message=CONST.LOG_MESSAGE_TEMPLATE.format(
+                    self.log_prefix,
+                    CONST.MAPPING_INVALID_MESSAGE.format(
+                        platform=CONST.PLATFORM_NAME, error=err.message
+                    ),
                 ),
-                details=traceback.format_exc(),
+                details=str(traceback.format_exc()),
+                resolution=CONST.MAPPING_RESOLUTION,
             )
         return False

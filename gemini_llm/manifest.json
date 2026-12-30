@@ -1,0 +1,46 @@
+{
+  "name": "Google Gemini",
+  "id": "gemini_llm",
+  "type": "llm_provider",
+  "version": "1.0.0",
+  "module": "LLMProvider",
+  "minimum_version": "7.0.0",
+  "patch_supported": false,
+  "description": "Configure a Google Gemini LLM provider for AI-powered analysis workflows in Cloud Exchange.",
+  "configuration": [
+    {
+      "label": "API Key",
+      "key": "api_key",
+      "type": "password",
+      "default": "",
+      "mandatory": true,
+      "description": "Gemini API key from a Google Cloud project with an active billing account (paid tier). Navigate to https://aistudio.google.com/app/apikey to generate or retrieve your API key. Free-tier keys are not supported."
+    },
+    {
+      "label": "Model",
+      "key": "model",
+      "type": "choice",
+      "has_api_call": true,
+      "payload_fields": [
+        "model"
+      ],
+      "choices": [
+        {
+          "key": "Gemini 4 Neon",
+          "value": "gemini-4-neon"
+        },
+        {
+          "key": "Gemini Helium",
+          "value": "gemini-helium"
+        },
+        {
+          "key": "Gemini 4 Hydrogen",
+          "value": "gemini-4-hydrogen"
+        }
+      ],
+      "default": "gemini-4-neon",
+      "mandatory": true,
+      "description": "Default model to use for AI-powered analysis. Web search is limited to the Netskope documentation (docs.netskope.com) and needs outbound access to docs.netskope.com (and PURSR3Z1O7-dsn.algolia.net for page excerpts); without it, answers are given without web search."
+    }
+  ]
+}

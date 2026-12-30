@@ -1,0 +1,86 @@
+{
+  "name": "OpenAI",
+  "id": "openai_llm",
+  "type": "llm_provider",
+  "version": "1.0.0",
+  "module": "LLMProvider",
+  "minimum_version": "7.0.0",
+  "patch_supported": false,
+  "description": "Configure an OpenAI LLM provider for AI-powered analysis workflows in Cloud Exchange.",
+  "configuration": [
+    {
+      "label": "API Key",
+      "key": "api_key",
+      "type": "password",
+      "default": "",
+      "mandatory": true,
+      "description": "OpenAI API key used for authentication. Navigate to https://platform.openai.com/api-keys to generate or retrieve your API key. A restricted key needs at least the 'List models: Read' and 'Responses API: Write' permissions."
+    },
+    {
+      "label": "Model",
+      "key": "model",
+      "type": "choice",
+      "has_api_call": true,
+      "payload_fields": [
+        "model"
+      ],
+      "choices": [
+        {
+          "key": "GPT-6.2 Sol",
+          "value": "gpt-6.2-sol"
+        },
+        {
+          "key": "GPT-6.1 Terra",
+          "value": "gpt-6.1-terra"
+        },
+        {
+          "key": "GPT-6.1 Sol",
+          "value": "gpt-6.1-sol"
+        }
+      ],
+      "default": "gpt-6.2-sol",
+      "mandatory": true,
+      "description": "Default model to use for AI-powered analysis. Built-in web search (OpenAI Responses API) enriches the analysis with results from docs.netskope.com only."
+    },
+    {
+      "label": "API Region",
+      "key": "api_region",
+      "type": "choice",
+      "choices": [
+        {
+          "key": "Global",
+          "value": "global"
+        },
+        {
+          "key": "United States",
+          "value": "us"
+        },
+        {
+          "key": "European Union",
+          "value": "eu"
+        }
+      ],
+      "default": "global",
+      "mandatory": true,
+      "description": "OpenAI API endpoint to use. United States and European Union keep processing in that data-residency region and need an API key from an OpenAI project created in that region, or from a Global project with per-request data residency enabled. OpenAI charges 10% more for regional processing."
+    },
+    {
+      "label": "Organization ID (Optional)",
+      "key": "organization_id",
+      "type": "text",
+      "default": "",
+      "mandatory": false,
+      "placeholder": "org-...",
+      "description": "Optional. OpenAI organization ID, sent as the OpenAI-Organization header. Needed only when the API key belongs to more than one organization."
+    },
+    {
+      "label": "Project ID (Optional)",
+      "key": "project_id",
+      "type": "text",
+      "default": "",
+      "mandatory": false,
+      "placeholder": "proj_...",
+      "description": "Optional. OpenAI project ID, sent as the OpenAI-Project header. Needed only for a legacy user API key that is not scoped to a project."
+    }
+  ]
+}

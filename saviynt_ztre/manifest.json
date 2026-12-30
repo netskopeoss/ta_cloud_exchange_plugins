@@ -1,0 +1,315 @@
+{
+    "name": "Saviynt",
+    "description": "This plugin is used to pull Users and their risk details, including the Saviynt user risk score, from the Admin > Identity Repository > Users page of Saviynt. It also supports the 'Add to User Group', 'Remove from User Group' and 'Add/Remove Custom Property Value' actions on Saviynt users.",
+    "id": "saviynt_ztre",
+    "module": "CRE",
+    "netskope": false,
+    "version": "1.0.0",
+    "minimum_version": "6.1.0",
+    "configuration": [
+        {
+            "label": "Tenant URL",
+            "key": "tenant_url",
+            "type": "text",
+            "default": "",
+            "mandatory": true,
+            "placeholder": "https://<tenant>.saviyntcloud.com",
+            "description": "Saviynt EIC tenant URL, for example https://<tenant>.saviyntcloud.com. Do not add /ECM."
+        },
+        {
+            "label": "Username",
+            "key": "username",
+            "type": "text",
+            "default": "",
+            "mandatory": true,
+            "placeholder": "netskope_api_user",
+            "description": "Username of the Saviynt API user. The user's SAV role must allow access to the Saviynt web services listed in the plugin guide."
+        },
+        {
+            "label": "Password",
+            "key": "password",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "Password of the Saviynt API user."
+        },
+        {
+            "label": "Custom Properties",
+            "key": "additional_attributes",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "Custom Property 1",
+                    "value": "customproperty1"
+                },
+                {
+                    "key": "Custom Property 2",
+                    "value": "customproperty2"
+                },
+                {
+                    "key": "Custom Property 3",
+                    "value": "customproperty3"
+                },
+                {
+                    "key": "Custom Property 4",
+                    "value": "customproperty4"
+                },
+                {
+                    "key": "Custom Property 5",
+                    "value": "customproperty5"
+                },
+                {
+                    "key": "Custom Property 6",
+                    "value": "customproperty6"
+                },
+                {
+                    "key": "Custom Property 7",
+                    "value": "customproperty7"
+                },
+                {
+                    "key": "Custom Property 8",
+                    "value": "customproperty8"
+                },
+                {
+                    "key": "Custom Property 9",
+                    "value": "customproperty9"
+                },
+                {
+                    "key": "Custom Property 10",
+                    "value": "customproperty10"
+                },
+                {
+                    "key": "Custom Property 11",
+                    "value": "customproperty11"
+                },
+                {
+                    "key": "Custom Property 12",
+                    "value": "customproperty12"
+                },
+                {
+                    "key": "Custom Property 13",
+                    "value": "customproperty13"
+                },
+                {
+                    "key": "Custom Property 14",
+                    "value": "customproperty14"
+                },
+                {
+                    "key": "Custom Property 15",
+                    "value": "customproperty15"
+                },
+                {
+                    "key": "Custom Property 16",
+                    "value": "customproperty16"
+                },
+                {
+                    "key": "Custom Property 17",
+                    "value": "customproperty17"
+                },
+                {
+                    "key": "Custom Property 18",
+                    "value": "customproperty18"
+                },
+                {
+                    "key": "Custom Property 19",
+                    "value": "customproperty19"
+                },
+                {
+                    "key": "Custom Property 20",
+                    "value": "customproperty20"
+                },
+                {
+                    "key": "Custom Property 21",
+                    "value": "customproperty21"
+                },
+                {
+                    "key": "Custom Property 22",
+                    "value": "customproperty22"
+                },
+                {
+                    "key": "Custom Property 23",
+                    "value": "customproperty23"
+                },
+                {
+                    "key": "Custom Property 24",
+                    "value": "customproperty24"
+                },
+                {
+                    "key": "Custom Property 25",
+                    "value": "customproperty25"
+                },
+                {
+                    "key": "Custom Property 26",
+                    "value": "customproperty26"
+                },
+                {
+                    "key": "Custom Property 27",
+                    "value": "customproperty27"
+                },
+                {
+                    "key": "Custom Property 28",
+                    "value": "customproperty28"
+                },
+                {
+                    "key": "Custom Property 29",
+                    "value": "customproperty29"
+                },
+                {
+                    "key": "Custom Property 30",
+                    "value": "customproperty30"
+                },
+                {
+                    "key": "Custom Property 31",
+                    "value": "customproperty31"
+                },
+                {
+                    "key": "Custom Property 32",
+                    "value": "customproperty32"
+                },
+                {
+                    "key": "Custom Property 33",
+                    "value": "customproperty33"
+                },
+                {
+                    "key": "Custom Property 34",
+                    "value": "customproperty34"
+                },
+                {
+                    "key": "Custom Property 35",
+                    "value": "customproperty35"
+                },
+                {
+                    "key": "Custom Property 36",
+                    "value": "customproperty36"
+                },
+                {
+                    "key": "Custom Property 37",
+                    "value": "customproperty37"
+                },
+                {
+                    "key": "Custom Property 38",
+                    "value": "customproperty38"
+                },
+                {
+                    "key": "Custom Property 39",
+                    "value": "customproperty39"
+                },
+                {
+                    "key": "Custom Property 40",
+                    "value": "customproperty40"
+                },
+                {
+                    "key": "Custom Property 41",
+                    "value": "customproperty41"
+                },
+                {
+                    "key": "Custom Property 42",
+                    "value": "customproperty42"
+                },
+                {
+                    "key": "Custom Property 43",
+                    "value": "customproperty43"
+                },
+                {
+                    "key": "Custom Property 44",
+                    "value": "customproperty44"
+                },
+                {
+                    "key": "Custom Property 45",
+                    "value": "customproperty45"
+                },
+                {
+                    "key": "Custom Property 46",
+                    "value": "customproperty46"
+                },
+                {
+                    "key": "Custom Property 47",
+                    "value": "customproperty47"
+                },
+                {
+                    "key": "Custom Property 48",
+                    "value": "customproperty48"
+                },
+                {
+                    "key": "Custom Property 49",
+                    "value": "customproperty49"
+                },
+                {
+                    "key": "Custom Property 50",
+                    "value": "customproperty50"
+                },
+                {
+                    "key": "Custom Property 51",
+                    "value": "customproperty51"
+                },
+                {
+                    "key": "Custom Property 52",
+                    "value": "customproperty52"
+                },
+                {
+                    "key": "Custom Property 53",
+                    "value": "customproperty53"
+                },
+                {
+                    "key": "Custom Property 54",
+                    "value": "customproperty54"
+                },
+                {
+                    "key": "Custom Property 55",
+                    "value": "customproperty55"
+                },
+                {
+                    "key": "Custom Property 56",
+                    "value": "customproperty56"
+                },
+                {
+                    "key": "Custom Property 57",
+                    "value": "customproperty57"
+                },
+                {
+                    "key": "Custom Property 58",
+                    "value": "customproperty58"
+                },
+                {
+                    "key": "Custom Property 59",
+                    "value": "customproperty59"
+                },
+                {
+                    "key": "Custom Property 60",
+                    "value": "customproperty60"
+                },
+                {
+                    "key": "Custom Property 61",
+                    "value": "customproperty61"
+                },
+                {
+                    "key": "Custom Property 62",
+                    "value": "customproperty62"
+                },
+                {
+                    "key": "Custom Property 63",
+                    "value": "customproperty63"
+                },
+                {
+                    "key": "Custom Property 64",
+                    "value": "customproperty64"
+                },
+                {
+                    "key": "Custom Property 65",
+                    "value": "customproperty65"
+                },
+                {
+                    "key": "Additional Custom Property",
+                    "value": "additional_custom_property"
+                }
+            ],
+            "default": [],
+            "mandatory": false,
+            "description": "Select the Saviynt user custom properties (Custom Property 1 to Custom Property 65) to pull in addition to the standard fields. Each one is added to the 'Users' entity as 'Attribute - Custom Property <number>'. Select 'Additional Custom Property' to pull attributes that are not in the list. Custom property meanings are set by each Saviynt customer; select only custom properties that hold no secrets.",
+            "has_api_call": true,
+            "payload_fields": [
+                "additional_attributes"
+            ]
+        }
+    ]
+}

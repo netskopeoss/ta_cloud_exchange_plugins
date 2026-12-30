@@ -37,7 +37,7 @@ from typing import Optional, Tuple
 
 MODULE_NAME = "LLM-PROVIDER"
 PLUGIN_NAME = "Anthropic"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 
 # Ref: https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
 ALLOWED_DOMAINS = ["docs.netskope.com"]
@@ -75,6 +75,15 @@ class ModelSpec:
     max_tokens_ceiling: int = MAX_OUTPUT_128K
     input_price: Optional[float] = None
     output_price: Optional[float] = None
+    # False for models that reject a forced tool_choice ({"type": "any"} or
+    # {"type": "tool"}) with HTTP 400 'tool_choice: type "tool" and "any" are not
+    # supported for this model.' Core forces tool_choice in the Copilot turn
+    # (ToolStrategy), the structured repair, the CRE Auto-Mapper and every agent whose
+    # model has no LangChain profile. For these models get_runnable() sends
+    # thinking=ADAPTIVE_THINKING (their API default), so the bundled
+    # langchain_anthropic drops a forced tool_choice instead of sending it.
+    # Ref: https://platform.claude.com/docs/en/about-claude/models/migration-guide
+    forced_tool_choice: bool = True
 
 
 # Ref: https://platform.claude.com/docs/en/about-claude/model-deprecations#model-status
@@ -82,16 +91,59 @@ class ModelSpec:
 # per-model max_tokens is the tuned optimum (thinking + a full structured turn), and
 # a deployment can raise it to the ceiling via the AI_COPILOT_MAX_TOKENS env var.
 SUPPORTED_MODELS: dict = {
-    "claude-opus-5": ModelSpec(
-        "Claude Opus 5", FULL_EFFORT, "web_search_20260209", input_price=5.0, output_price=25.0
+    "claude-opus-5-5": ModelSpec(
+        "Claude Opus 5.5",
+        FULL_EFFORT,
+        "web_search_20260209",
+        input_price=4.0,
+        output_price=20.0,
+        forced_tool_choice=False,
     ),
-    "claude-opus-4-8": ModelSpec(
-        "Claude Opus 4.8", FULL_EFFORT, "web_search_20260209", input_price=5.0, output_price=25.0
+    "claude-sonnet-5-5": ModelSpec(
+        "Claude Sonnet 5.5",
+        FULL_EFFORT,
+        "web_search_20260209",
+        input_price=2.0,
+        output_price=10.0,
+        forced_tool_choice=False,
     ),
+    # The 1.1.0 default, kept so every plugin offers at least three models without a
+    # lower tier (decided 2026-12-23). Configurations saved with it in 1.1.0 re-enable
+    # after the upgrade unchanged.
     "claude-sonnet-5": ModelSpec(
-        "Claude Sonnet 5", FULL_EFFORT, "web_search_20260209", input_price=2.0, output_price=10.0
+        "Claude Sonnet 5",
+        FULL_EFFORT,
+        "web_search_20260209",
+        input_price=2.0,
+        output_price=10.0,
     ),
 }
+
+# Sent as ChatAnthropic(thinking=...) for models with forced_tool_choice=False.
+# Adaptive thinking is what these models run when `thinking` is omitted, so the only
+# change to the request is the forced tool_choice that langchain_anthropic drops.
+ADAPTIVE_THINKING = {"type": "adaptive"}
+
+# LangChain model profile for supported models that the bundled langchain_anthropic
+# (1.5.4) has no profile for. Without a profile, create_agent() treats a bare response
+# schema as "no native structured output" and falls back to a forced tool call
+# (ToolStrategy), so the Analyze agent would lose the native structured output
+# (output_config.format) the older Claude models get. Values match the Models API.
+NEW_MODEL_PROFILE = {
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 128000,
+    "text_inputs": True,
+    "image_inputs": True,
+    "pdf_inputs": True,
+    "text_outputs": True,
+    "reasoning_output": True,
+    "tool_calling": True,
+    "structured_output": True,
+}
+
+# Model lifecycle fields returned by GET /v1/models/{model_id}; checked by validate().
+MODEL_LIFECYCLE_ACTIVE = "active"
+MODEL_LIFECYCLE_RETIRED = "retired"
 
 # Deployment-level ceiling override: set AI_COPILOT_MAX_TOKENS to raise the per-response budget
 # (e.g. to run a model up to its 128K output ceiling). When set + valid it WINS over both the
@@ -140,12 +192,12 @@ STOP_REASON_MAP = {
     "model_context_window_exceeded": "context_exceeded",
 }
 
-# Anthropic API HTTP details used by utils/api_client.py.
+# Anthropic API HTTP details used by utils/helper.py.
 ANTHROPIC_MODEL_DETAIL_URL = "https://api.anthropic.com/v1/models/{model}"
 ANTHROPIC_VERSION = "2023-06-01"
 
 # Resolution text for validate()'s fetch_model() failure, keyed by the HTTP status code
-# api_client.py's ValueError carries (see api_client._api_error). Picked in main.py so the
+# helper.py's ValueError carries (see helper._api_error). Picked in main.py so the
 # logged resolution matches what actually went wrong instead of one generic message for
 # every status. FETCH_MODEL_DEFAULT_RESOLUTION covers a 5xx, an unmapped status, and the
 # no-status-code case (network/proxy connectivity failure — no HTTP response was received).

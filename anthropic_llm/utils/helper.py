@@ -36,7 +36,18 @@ from typing import Optional
 
 import requests
 
-from .anthropic_constants import ANTHROPIC_MODEL_DETAIL_URL, ANTHROPIC_VERSION
+from .constants import ANTHROPIC_MODEL_DETAIL_URL, ANTHROPIC_VERSION
+
+
+def _network_error(message: str, resolution: str) -> ValueError:
+    """Build the ValueError for a request that never got an HTTP response.
+
+    resolution is read by main._resolution_for_fetch_error so the log entry names the
+    actual fix (SSL trust, proxy credentials) instead of the generic connectivity hint.
+    """
+    err = ValueError(message)
+    err.resolution = resolution
+    return err
 
 
 def _api_error(message: str, status_code: int) -> ValueError:
@@ -92,6 +103,25 @@ def _get(
             verify=ssl_validation,
             timeout=timeout,
         )
+    except requests.exceptions.SSLError as exc:
+        # A TLS-inspecting proxy whose CA is not trusted fails here (seen in the E2E run).
+        raise _network_error(
+            "SSL certificate verification failed while connecting to the Anthropic API.",
+            "Ensure that the CA certificate of any TLS-inspecting proxy is trusted by Cloud "
+            "Exchange, or disable SSL validation for this LLM provider if that is acceptable "
+            "for your environment.",
+        ) from exc
+    except requests.exceptions.ProxyError as exc:
+        if "407" in str(exc):
+            raise _network_error(
+                "Proxy authentication failed (HTTP 407). Verify the proxy username and password.",
+                "Ensure that the proxy username and password configured in Settings > General > "
+                "Proxy are correct.",
+            ) from exc
+        raise _network_error(
+            "Proxy error occurred. Verify the proxy configuration provided.",
+            "Ensure that the proxy configuration is correct and the proxy server is reachable.",
+        ) from exc
     except requests.exceptions.RequestException as exc:
         raise ValueError(
             "Unable to reach the Anthropic API. Check network/proxy connectivity and try again."

@@ -2,7 +2,7 @@
   "name": "Anthropic",
   "id": "anthropic_llm",
   "type": "llm_provider",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "module": "LLMProvider",
   "minimum_version": "7.0.0",
   "patch_supported": false,
@@ -26,21 +26,21 @@
       ],
       "choices": [
         {
-          "key": "Claude Opus 5",
-          "value": "claude-opus-5"
+          "key": "Claude Sonnet 5.5",
+          "value": "claude-sonnet-5-5"
         },
         {
-          "key": "Claude Opus 4.8",
-          "value": "claude-opus-4-8"
+          "key": "Claude Opus 5.5",
+          "value": "claude-opus-5-5"
         },
         {
           "key": "Claude Sonnet 5",
           "value": "claude-sonnet-5"
         }
       ],
-      "default": "claude-sonnet-5",
+      "default": "claude-sonnet-5-5",
       "mandatory": true,
-      "description": "Default model to use for AI-powered analysis. Built-in web search (which enriches analysis with results from docs.netskope.com and the open web) is available if enabled for your organization's Claude Console."
+      "description": "Default model to use for AI-powered analysis. Built-in web search (limited to docs.netskope.com) is used if web search is enabled for your organization in the Claude Console."
     }
   ]
 }

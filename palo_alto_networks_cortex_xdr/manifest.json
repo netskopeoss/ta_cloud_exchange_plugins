@@ -1,153 +1,341 @@
 {
-  "name": "Palo Alto Networks Cortex XDR",
-  "id": "palo_alto_networks_cortex_xdr",
-  "version": "1.0.0",
-  "description": "This plugin fetches indicators of type SHA256 and MD5 from Palo Alto Networks Cortex XDR and supports the sharing of SHA256, MD5, and URL (Domain and IPv4) indicators to the Palo Alto Networks Cortex XDR platform.",
-  "patch_supported": true,
-  "push_supported": true,
-  "configuration": [
-    {
-      "label": "Base URL",
-      "key": "base_url",
-      "type": "text",
-      "default": "",
-      "mandatory": true,
-      "description": "Base URL of the Palo Alto Networks Cortex XDR tenant. e.g. https://api-TENANTNAME.xdr.REGION.paloaltonetworks.com"
-    },
-    {
-      "label": "API Key ID",
-      "key": "api_key_id",
-      "type": "text",
-      "default": "",
-      "mandatory": true,
-      "description": "API Key ID can be found in API Keys under Configurations section from Palo Alto Networks Cortex XDR Platform."
-    },
-    {
-      "label": "API Key",
-      "key": "api_key",
-      "type": "password",
-      "default": "",
-      "mandatory": true,
-      "description": "API Key can be found in API Keys under Configurations section from Palo Alto Networks Cortex XDR Platform."
-    },
-    {
-      "label": "Authentication Method",
-      "key": "auth_method",
-      "type": "choice",
-      "choices": [
+    "name": "Palo Alto Networks Cortex XDR",
+    "id": "palo_alto_networks_cortex_xdr",
+    "version": "2.0.0",
+    "module": "CTE",
+    "minimum_version": "6.1.0",
+    "description": "This plugin pulls indicators of type SHA256, IP, Domain and URL from the artifacts of Palo Alto Networks Cortex XDR cases. It shares SHA256, MD5, IP, Domain (Domain, FQDN and Hostname) and URL indicators to Palo Alto Networks Cortex XDR IOC rules. It supports pull retraction and push retraction of indicators.",
+    "push_supported": true,
+    "patch_supported": true,
+    "fetch_retraction_info": true,
+    "delete_supported": true,
+    "configuration": [
         {
-          "key": "Standard",
-          "value": "standard"
+            "label": "Base URL",
+            "key": "base_url",
+            "type": "text",
+            "default": "",
+            "placeholder": "https://api-<tenant>.xdr.<region>.paloaltonetworks.com",
+            "mandatory": true,
+            "description": "Base URL of the Palo Alto Networks Cortex XDR tenant API. e.g. https://api-TENANTNAME.xdr.REGION.paloaltonetworks.com. Navigate to 'Settings > Configurations > API Keys' and click 'Copy API URL'."
         },
         {
-          "key": "Advanced",
-          "value": "advanced"
+            "label": "API Key ID",
+            "key": "api_key_id",
+            "type": "text",
+            "default": "",
+            "placeholder": "e.g. 12",
+            "mandatory": true,
+            "description": "ID of the API Key. Navigate to 'Settings > Configurations > API Keys' to find it in the ID column."
+        },
+        {
+            "label": "API Key",
+            "key": "api_key",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "API Key. Navigate to 'Settings > Configurations > API Keys' to generate it. The key role needs to read cases and edit IOC rules."
+        },
+        {
+            "label": "Authentication Method",
+            "key": "auth_method",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Standard",
+                    "value": "standard"
+                },
+                {
+                    "key": "Advanced",
+                    "value": "advanced"
+                }
+            ],
+            "default": "standard",
+            "mandatory": true,
+            "description": "Security level selected while creating the API Key."
+        },
+        {
+            "label": "Enable Polling",
+            "key": "is_pull_required",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "default": "Yes",
+            "mandatory": true,
+            "description": "Enable or disable pulling indicators from Palo Alto Networks Cortex XDR. Disable it if you only need to share indicators to Palo Alto Networks Cortex XDR."
+        },
+        {
+            "label": "Type of Threat data to pull",
+            "key": "threat_data_type",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "SHA256",
+                    "value": "sha256"
+                },
+                {
+                    "key": "IP",
+                    "value": "ip"
+                },
+                {
+                    "key": "Domain",
+                    "value": "domain"
+                },
+                {
+                    "key": "URL",
+                    "value": "url"
+                }
+            ],
+            "default": [
+                "sha256",
+                "ip",
+                "domain",
+                "url"
+            ],
+            "mandatory": false,
+            "description": "Types of indicators to pull from case artifacts. IP pulls the IPs and CIDRs found in the IP and domain fields of network artifacts. Domain pulls the domains of the domain field. URL pulls the other values of these two fields. MD5 is not available from Cortex XDR case artifacts. If none is selected, all types are pulled.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Case Domain",
+            "key": "case_domain",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "Security",
+                    "value": "Security"
+                },
+                {
+                    "key": "Posture",
+                    "value": "Posture"
+                },
+                {
+                    "key": "Health",
+                    "value": "Health"
+                },
+                {
+                    "key": "Hunting",
+                    "value": "Hunting"
+                },
+                {
+                    "key": "IT",
+                    "value": "IT"
+                },
+                {
+                    "key": "Initiative",
+                    "value": "Initiative"
+                }
+            ],
+            "default": [
+                "Security"
+            ],
+            "mandatory": false,
+            "description": "Only cases from the selected domains are pulled. Security is the domain that holds threat artifacts. Removing a domain later makes its indicators retract when a Retraction Interval is set. If none is selected, only Security cases are pulled.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Case Status",
+            "key": "case_status",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "New",
+                    "value": "New"
+                },
+                {
+                    "key": "In Progress",
+                    "value": "In Progress"
+                },
+                {
+                    "key": "Resolved - Known Issue",
+                    "value": "Resolved - Known Issue"
+                },
+                {
+                    "key": "Resolved - Duplicate Case",
+                    "value": "Resolved - Duplicate Case"
+                },
+                {
+                    "key": "Resolved - False Positive",
+                    "value": "Resolved - False Positive"
+                },
+                {
+                    "key": "Resolved - Other",
+                    "value": "Resolved - Other"
+                },
+                {
+                    "key": "Resolved - True Positive",
+                    "value": "Resolved - True Positive"
+                },
+                {
+                    "key": "Resolved - Security Testing",
+                    "value": "Resolved - Security Testing"
+                }
+            ],
+            "default": [
+                "New",
+                "In Progress"
+            ],
+            "mandatory": false,
+            "description": "Only cases in the selected statuses are pulled. Keep it empty to pull cases in every status. When a Retraction Interval is set, indicators of a case that moves to a status not selected here are retracted.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Pull Only Malicious Artifacts",
+            "key": "only_malicious",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "default": "No",
+            "mandatory": true,
+            "description": "Applies to file hashes only: when Yes, only file artifacts marked malicious or with a WildFire verdict of Malware are pulled. IP and Domain artifacts are always pulled because Cortex XDR gives them no maliciousness field.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Severity",
+            "key": "severity",
+            "type": "multichoice",
+            "choices": [
+                {
+                    "key": "Informational",
+                    "value": "informational"
+                },
+                {
+                    "key": "Low",
+                    "value": "low"
+                },
+                {
+                    "key": "Medium",
+                    "value": "medium"
+                },
+                {
+                    "key": "High",
+                    "value": "high"
+                },
+                {
+                    "key": "Critical",
+                    "value": "critical"
+                }
+            ],
+            "default": [
+                "informational",
+                "low",
+                "medium",
+                "high",
+                "critical"
+            ],
+            "mandatory": false,
+            "description": "Only cases with the selected severities are pulled. The case severity is added as a 'Case Severity' tag when tagging is enabled; the indicator severity is not set. If none is selected, cases of every severity are pulled.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Enable Tagging",
+            "key": "enable_tagging",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "yes"
+                },
+                {
+                    "key": "No",
+                    "value": "no"
+                }
+            ],
+            "default": "yes",
+            "mandatory": true,
+            "description": "Enable or disable tagging. Tags carry the case tags, MITRE tactics and techniques, the case status, the case severity and, for file hashes, the WildFire verdict, Is Malicious and Low Confidence values.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Retraction Interval (in days)",
+            "key": "retraction_interval",
+            "type": "number",
+            "mandatory": false,
+            "description": "Number of days of case updates to check for pull retraction. Leave it empty to disable pull retraction. Only indicators pulled within this many days are checked. An indicator is retracted when no case updated in this window still holds it with a selected Case Status. Value must be from 1 to 365.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
+        },
+        {
+            "label": "Enable Push Retraction",
+            "key": "enable_push_retraction",
+            "type": "choice",
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "default": "No",
+            "mandatory": true,
+            "description": "When Yes, IOC rules shared to Palo Alto Networks Cortex XDR are deleted when Cloud Exchange retracts the indicator. Cortex XDR keeps one rule per value, so the delete removes the rule for that value whoever last edited it."
+        },
+        {
+            "label": "Initial Range (in days)",
+            "key": "days",
+            "type": "number",
+            "default": 7,
+            "mandatory": true,
+            "description": "Number of days of case updates to pull in the first run. Value must be from 1 to 365.",
+            "condition": {
+                "key": "is_pull_required",
+                "values": [
+                    "Yes"
+                ]
+            }
         }
-      ],
-      "default": "standard",
-      "mandatory": true,
-      "description": "Select the authentication method that is used while creating the API Key."
-    },
-    {
-      "label": "Enable Polling",
-      "key": "is_pull_required",
-      "type": "choice",
-      "choices": [
-        {
-          "key": "Yes",
-          "value": "Yes"
-        },
-        {
-          "key": "No",
-          "value": "No"
-        }
-      ],
-      "default": "Yes",
-      "mandatory": true,
-      "description": "Enable/Disable polling Threat IoCs from Palo Alto Networks Cortex XDR. Disable if you only need to push Threat IoCs to Palo Alto Networks Cortex XDR."
-    },
-    {
-      "label": "Type of Threat data to pull",
-      "key": "threat_data_type",
-      "type": "multichoice",
-      "choices": [
-        {
-          "key": "SHA256",
-          "value": "sha256"
-        },
-        {
-          "key": "MD5",
-          "value": "md5"
-        }
-      ],
-      "default": [
-        "sha256",
-        "md5"
-      ],
-      "mandatory": false,
-      "description": "Type of Threat data to pull. Allowed values are SHA256 and MD5."
-    },
-    {
-      "label": "Severity",
-      "key": "severity",
-      "type": "multichoice",
-      "choices": [
-        {
-          "key": "Informational",
-          "value": "informational"
-        },
-        {
-          "key": "Low",
-          "value": "low"
-        },
-        {
-          "key": "Medium",
-          "value": "medium"
-        },
-        {
-          "key": "High",
-          "value": "high"
-        },
-        {
-          "key": "Critical",
-          "value": "critical"
-        }
-      ],
-      "default": [
-        "informational",
-        "low",
-        "medium",
-        "high",
-        "critical"
-      ],
-      "mandatory": false,
-      "description": "Only indicators with matching severity will be saved."
-    },
-    {
-      "label": "Enable Tagging",
-      "key": "enable_tagging",
-      "type": "choice",
-      "choices": [
-        {
-          "key": "Yes",
-          "value": "yes"
-        },
-        {
-          "key": "No",
-          "value": "no"
-        }
-      ],
-      "default": "yes",
-      "mandatory": true,
-      "description": "Enable/Disable tagging functionality."
-    },
-    {
-      "label": "Initial Range (in days)",
-      "key": "days",
-      "type": "number",
-      "mandatory": true,
-      "default": 7,
-      "description": "Number of days to pull the Threat IoCs for the initial run."
-    }
-  ]
+    ]
 }

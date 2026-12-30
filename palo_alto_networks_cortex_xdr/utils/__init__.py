@@ -29,35 +29,5 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-CTE Palo Alto Networks Cortex XDR plugin constants.
+CTE Palo Alto Networks Cortex XDR plugin utilities package.
 """
-
-from netskope.integrations.cte.models import IndicatorType, SeverityType
-
-MODULE_NAME = "CTE"
-PLUGIN_NAME = "Palo Alto Networks Cortex XDR"
-PLATFORM_NAME = "Palo Alto Networks Cortex XDR"
-PLUGIN_VERSION = "1.0.0"
-MAX_API_CALLS = 3
-DEFAULT_WAIT_TIME = 60
-DEFAULT_BATCH_SIZE = 1000
-INTERNAL_SEVERITY_TO_CORTEX = {
-    SeverityType.UNKNOWN: "INFO",
-    SeverityType.LOW: "LOW",
-    SeverityType.MEDIUM: "MEDIUM",
-    SeverityType.HIGH: "HIGH",
-    SeverityType.CRITICAL: "CRITICAL",
-}
-PALOALTOCORTEXXD_TO_INTERNAL_TYPE = {
-    "actor_process_image_sha256": IndicatorType.SHA256,
-    "actor_process_image_md5": IndicatorType.MD5,
-}
-CORTEX_TO_CE_SEVERITY_MAPPING = {
-    "informational": SeverityType.LOW,
-    "low": SeverityType.LOW,
-    "medium": SeverityType.MEDIUM,
-    "high": SeverityType.HIGH,
-    "critical": SeverityType.CRITICAL,
-}
-MAX_INDICATOR_THRESHOLD = 100000
-PLUGIN_CHECKPOINT = "palo_alto_networks_cortex_xdr_checkpoint"

@@ -37,7 +37,7 @@ import ipaddress
 import json
 import re
 import traceback
-from typing import Dict, List, Set, Tuple, Union, Literal
+from typing import Dict, List, Optional, Pattern, Set, Tuple, Union, Literal
 
 from netskope.common.utils import (
     AlertsHelper,
@@ -70,14 +70,32 @@ from .utils.helper import (
     NetskopeThreatExchangeHelper,
 )
 from .utils.constants import (
+    NETWORK_PROFILE_ROLL_OVER_SUFFIX_LENGTH,
+    SKIP_EXCESS_IPS_OPTIONS,
+    MAX_URL_LIST_RETRACTION_SIZE_MB,
     CUSTOM_SEPARATOR,
     REGEX_FOR_DOMAIN,
     REGEX_FOR_URL,
     REGEX_FOR_IPV4_RANGE,
     REGEX_HOST,
     BATCH_SIZE,
-    MAX_PUSH_INDICATORS,
-    MAX_PUSH_HOSTS,
+    DEFAULT_URL_LIST_COUNT_LIMIT,
+    DEFAULT_FILE_HASH_COUNT_LIMIT,
+    DEFAULT_PRIVATE_APP_HOST_LIMIT,
+    DEFAULT_DNS_PROFILE_SIZE_MB,
+    MAX_DNS_PROFILE_SIZE_MB,
+    DESTINATION_PROFILE_EXACT_TOTAL_LIMIT,
+    DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT,
+    DESTINATION_PROFILE_REGEX_TOTAL_LIMIT,
+    NETWORK_PROFILE_PER_PROFILE_LIMIT,
+    NETWORK_PROFILE_TENANT_TOTAL_LIMIT,
+    MAX_NETWORK_PROFILE_NAME_LENGTH,
+    MAX_NETWORK_PROFILE_DESC_LENGTH,
+    MAX_NETWORK_PROFILE_VALUE_LENGTH,
+    NETWORK_PROFILE_NAME_FORBIDDEN_CHARS,
+    NETWORK_PROFILE_COMMENT_PREFIXES,
+    NETWORK_PROFILE_EMPTY_PLACEHOLDER,
+    NETWORK_PROFILE_STATUS_PENDING_DELETE,
     URLS,
     MODULE_NAME,
     PLUGIN_NAME,
@@ -86,7 +104,6 @@ from .utils.constants import (
     MAX_QUERY_INDICATORS,
     RETRACTION,
     BYTES_TO_MB,
-    DNS_PROFILE_PAYLOAD_LIMIT,
     DNS_PROFILE_PAYLOAD_SAFETY_BUFFER,
     MAX_DNS_PROFILE_DESC_LENGTH,
     MAX_DNS_PROFILE_NAME_LENGTH,
@@ -107,6 +124,9 @@ from .utils.constants import (
     DNS_PROFILE_ACTION_TYPE_OPTIONS,
     BLOCK_ALL_EXCEPT_ALLOW_LIST_OPTIONS,
     DUPLICATE_FILE_HASH_REQUEST,
+    SANITIZE_PROTOCOL_ANY,
+    SANITIZE_PROTOCOL_CUSTOM,
+    SANITIZE_PROTOCOL_OPTIONS,
 )
 
 plugin_provider_helper = PluginProviderHelper()
@@ -814,6 +834,90 @@ class NetskopePlugin(PluginBase):
             raise NetskopeThreatExchangeException(error_message)
         return profiles
 
+    def _get_network_profiles(
+        self,
+        is_values_required: bool = False,
+        is_retraction: bool = False,
+        name_contains: Optional[str] = None,
+    ) -> Dict:
+        """Fetch network profiles from the Netskope Tenant.
+
+        Args:
+            is_values_required (bool): If True, fetch the full profiles,
+                including 'values' and 'status'. 'values' cannot be asked
+                for in 'fields', so no 'fields' are sent in that case.
+            is_retraction (bool): If True, add Retraction in logs.
+            name_contains (Optional[str]): Fetch only the profiles whose
+                name contains this text (filter 'name co'). Every profile
+                of a group contains the group name, so the result holds
+                the whole group. The match is partial and ignores case,
+                so other profiles can come back too:
+                ordered_network_profile_group keeps only the group's
+                profiles. Do not use the result for tenant-wide totals.
+                Not used when the text has a double quote, which would
+                break the filter.
+
+        Returns:
+            Dict: Profile name to profile details.
+        """
+        if is_retraction and RETRACTION not in self.log_prefix:
+            self.log_prefix = self.log_prefix + f" [{RETRACTION}]"
+        tenant_name = self.tenant.parameters.get("tenantName").strip()
+        headers = {
+            "Netskope-API-Token": resolve_secret(
+                self.tenant.parameters.get("v2token")
+            )
+        }
+        profiles = {}
+        offset = 0
+        limit = 100
+        logger_msg = "fetching network profiles"
+        try:
+            # Stop when a page has fewer items than asked for, so a wrong
+            # total count cannot end the loop early or make it endless.
+            while True:
+                params = {"offset": offset, "limit": limit}
+                if not is_values_required:
+                    params["fields"] = "id,name,values_count"
+                if name_contains and '"' not in name_contains:
+                    params["filter"] = f'name co "{name_contains}"'
+                response_json = self.netskope_helper.api_helper(
+                    logger_msg=logger_msg,
+                    url=URLS["V2_NETWORK_PROFILE"].format(tenant_name),
+                    method="get",
+                    params=params,
+                    error_codes=["CTE_1065", "CTE_1066"],
+                    message=f"Error occurred while {logger_msg}",
+                    headers=headers,
+                    verify=self.ssl_validation,
+                    proxies=self.proxy,
+                )
+                elements = response_json.get("elements", []) or []
+                for profile in elements:
+                    profiles[profile.get("name", "")] = profile
+                if len(elements) < limit:
+                    break
+                offset += len(elements)
+        except NetskopeThreatExchangeException:
+            raise
+        except Exception as err:
+            error_message = f"Error occurred while {logger_msg}."
+            self.logger.error(
+                message=f"{self.log_prefix}: {error_message} Error: {err}",
+                details=str(traceback.format_exc()),
+                resolution=(
+                    "Check that the Netskope Tenant is reachable and that "
+                    "the V2 API token has access to the "
+                    "/api/v2/profiles/networks endpoint."
+                ),
+            )
+            raise NetskopeThreatExchangeException(error_message)
+        self.logger.debug(
+            f"{self.log_prefix}: Fetched {len(profiles)} network "
+            "profile(s) from the Netskope Tenant."
+        )
+        return profiles
+
     def _batch_generator(
         self,
         items: List[Indicator],
@@ -997,6 +1101,7 @@ class NetskopePlugin(PluginBase):
         use_publisher_dns: bool,
         enable_tagging: bool,
         default_url: str,
+        max_hosts: int = DEFAULT_PRIVATE_APP_HOST_LIMIT,
     ) -> PushResult:
         """Push a private app to Netskope with the provided indicators, \
             app names, protocols, and publishers.
@@ -1015,6 +1120,8 @@ class NetskopePlugin(PluginBase):
             enable_tagging (bool): A boolean indicating whether to \
                 enable tagging.
             default_url (str): The default host.
+            max_hosts (int): Most hosts to share to the private app
+                ('Host Limit per Private App').
         Returns:
             PushResult: An object representing the result of \
                 the push operation.
@@ -1039,7 +1146,7 @@ class NetskopePlugin(PluginBase):
                 IndicatorType.IPV4,
                 getattr(IndicatorType, "IPV4_CIDR", None),
             ],
-            max_len=MAX_PUSH_HOSTS,
+            max_len=max_hosts,
         )
 
         try:
@@ -1104,7 +1211,8 @@ class NetskopePlugin(PluginBase):
             if remaining_indicators:
                 logger_msg += (
                     f" Skipping {len(remaining_indicators)} indicators "
-                    f"due to exceeding the maximum size of {MAX_PUSH_HOSTS}."
+                    f"because the private app can hold at most {max_hosts} "
+                    "hosts ('Host Limit per Private App')."
                 )
             self.logger.info(f"{self.log_prefix}: {logger_msg}")
             if existing_private_app_name == "create":
@@ -1393,6 +1501,10 @@ class NetskopePlugin(PluginBase):
         match_type: str,
         apply_pending_changes: str,
         enable_tagging: bool,
+        sanitize_pattern: Optional[Pattern] = None,
+        exact_profile_limit: int = DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT,
+        tenant_total_limit: int = DESTINATION_PROFILE_EXACT_TOTAL_LIMIT,
+        regex_total_limit: int = DESTINATION_PROFILE_REGEX_TOTAL_LIMIT,
     ) -> PushResult:
         """Push indicators to the destination profile on the Netskope Tenant.
 
@@ -1403,6 +1515,16 @@ class NetskopePlugin(PluginBase):
             match_type (str): Destination profile match type
             apply_pending_changes (str): Apply pending changes
             enable_tagging (bool): Enable tagging
+            sanitize_pattern (Optional[Pattern]): Pattern that matches the
+                leading protocol(s) to strip from the values before they
+                are shared. None means the values are shared as they are.
+            exact_profile_limit (int): Values one exact-type profile can
+                hold ('Exact Match Value Limit per Profile').
+            tenant_total_limit (int): Values all destination profiles
+                (Exact and RegEx) can hold together ('Max Destination
+                Profile Values per Tenant').
+            regex_total_limit (int): Values all regex-type profiles can
+                hold ('RegEx Value Limit per Tenant').
 
         Returns:
             PushResult: An object representing the result of
@@ -1414,11 +1536,16 @@ class NetskopePlugin(PluginBase):
             IndicatorType.URL,
             IndicatorType.IPV4,
             getattr(IndicatorType, "IPV4_CIDR", None),
-            getattr(IndicatorType, "IPV6_CIDR", None),
             IndicatorType.HOSTNAME,
             IndicatorType.DOMAIN,
             IndicatorType.FQDN,
         ]
+        # The tenant does not accept IPv6 in a destination profile, as an
+        # address or as a CIDR, so both are skipped before sending.
+        ipv6_types = (
+            IndicatorType.IPV6,
+            getattr(IndicatorType, "IPV6_CIDR", None),
+        )
         indicators = list(indicators)
         if not indicators:
             log_msg = "No indicators to share to the Destination Profile."
@@ -1436,18 +1563,29 @@ class NetskopePlugin(PluginBase):
         invalid_format_indicators = []
         limit_exceeded_indicators = []
         existing_values = []
-        # Maps the CIDR:/RANGE:-prefixed value pushed to the tenant back to
-        # the raw indicator value, so tag reconciliation (which matches
-        # indicators by their raw stored value) keeps working for them.
+        # Maps the value pushed to the tenant (CIDR:/RANGE:-prefixed and/or
+        # with the protocol stripped) back to the raw indicator value(s),
+        # so tag reconciliation (which matches indicators by their raw
+        # stored value) keeps working for them. It is one-to-many because
+        # values such as 'http://a.com' and 'https://a.com' become the same
+        # pushed value once the protocol is stripped.
         push_value_to_raw = {}
+        sanitized_count = 0
+        merged_duplicate_count = 0
 
         # Get destination profile details
         profiles = self._get_destination_profiles(is_values_required=True)
         profile_exists = profile_name in profiles
+        # The one-request PATCH replaces the whole value list, so it is used
+        # only when the list read from the tenant is complete.
+        existing_values_complete = False
         if profile_dict := profiles.get(profile_name, {}):
             profile_id = profile_dict.get("id", "")
             existing_values = profile_dict.get("values", [])
             match_type = profile_dict.get("type", match_type)
+            existing_values_complete = len(existing_values) == (
+                profile_dict.get("values_count")
+            )
 
         # Calculate available capacity based on limits
         max_shareable, usage_stats = (
@@ -1456,6 +1594,9 @@ class NetskopePlugin(PluginBase):
                 target_profile_name=profile_name,
                 match_type=match_type,
                 indicators_count=len(indicators),
+                exact_profile_limit=exact_profile_limit,
+                tenant_total_limit=tenant_total_limit,
+                regex_total_limit=regex_total_limit,
             )
         )
 
@@ -1463,6 +1604,15 @@ class NetskopePlugin(PluginBase):
             getattr(IndicatorType, "IPV4_CIDR", None),
             getattr(IndicatorType, "IPV6_CIDR", None),
         )
+
+        def _sanitize(ind_value: str, ind_type) -> str:
+            # For URL indicators only: strips the selected protocol(s)
+            # from the start of the value, and the trailing '/'. Other
+            # types, and every value when "Sanitize Protocol" is empty,
+            # are not changed.
+            return self.netskope_helper.sanitize_value(
+                ind_value, sanitize_pattern, ind_type == IndicatorType.URL
+            )
 
         def _compute_push_value(ind_value: str, ind_type) -> str:
             # There is no dedicated IndicatorType for IP ranges, so ranges
@@ -1484,30 +1634,39 @@ class NetskopePlugin(PluginBase):
         existing_values_set = set(existing_values)
 
         if max_shareable == 0:
+            tenant_full_msg = (
+                "The Destination Profiles on the Netskope Tenant already "
+                f"hold {tenant_total_limit} values, which is the 'Max "
+                "Destination Profile Values per Tenant'. Skipping sharing "
+                "indicators. If Netskope has raised this limit for your "
+                "tenant, update the parameter in the action."
+            )
             if match_type in ["sensitive", "insensitive"]:
-                if usage_stats["total_exact_available"] <= 0:
-                    logger_msg = (
-                        "Total Destination Profile limit reached. Cannot "
-                        "have more than 300000 values in Exact type profiles "
-                        "on the Netskope Tenant. Skipping sharing indicators."
-                    )
+                if usage_stats["total_available"] <= 0:
+                    logger_msg = tenant_full_msg
                 elif usage_stats["profile_available"] <= 0:
                     logger_msg = (
-                        f"Destination Profile '{profile_name}' limit "
-                        "reached. Cannot have more than 100000 values "
-                        "in a single Exact type profile. "
-                        "Skipping sharing indicators."
+                        f"Destination Profile '{profile_name}' already "
+                        f"holds {exact_profile_limit} values, which is the "
+                        "'Exact Match Value Limit per Profile'. Skipping "
+                        "sharing indicators. If Netskope has raised this "
+                        "limit for your tenant, update the parameter in the "
+                        "action."
                     )
                 else:
                     logger_msg = (
                         "Destination Profile limit reached "
                         "on the Netskope Tenant. Skipping sharing indicators."
                     )
+            elif usage_stats["total_available"] <= 0:
+                logger_msg = tenant_full_msg
             else:
                 logger_msg = (
-                    "Total Destination Profile limit reached. Cannot "
-                    "have more than 1000 regex values in Regex type profiles "
-                    "on the Netskope Tenant. Skipping sharing indicators."
+                    "The RegEx type Destination Profiles on the Netskope "
+                    f"Tenant already hold {regex_total_limit} values, which "
+                    "is the 'RegEx Value Limit per Tenant'. Skipping sharing "
+                    "indicators. If Netskope has raised this limit for your "
+                    "tenant, update the parameter in the action."
                 )
 
             self.logger.info(f"{self.log_prefix}: {logger_msg}")
@@ -1522,7 +1681,10 @@ class NetskopePlugin(PluginBase):
             failed_iocs = [
                 indicator.value
                 for indicator in indicators
-                if _compute_push_value(indicator.value, indicator.type)
+                if _compute_push_value(
+                    _sanitize(indicator.value, indicator.type),
+                    indicator.type,
+                )
                 not in existing_values_set
             ]
             if enable_tagging and failed_iocs:
@@ -1556,7 +1718,7 @@ class NetskopePlugin(PluginBase):
             indicator_type = indicator.type
             indicator_value = indicator.value
 
-            if indicator_type == IndicatorType.IPV6:
+            if indicator_type in ipv6_types:
                 ipv6_indicators.append(indicator_value)
                 continue
 
@@ -1564,7 +1726,13 @@ class NetskopePlugin(PluginBase):
                 skip_invalid_type.append(indicator_value)
                 continue
 
-            push_value = _compute_push_value(indicator_value, indicator_type)
+            sanitized_value = _sanitize(indicator_value, indicator_type)
+            if not sanitized_value.strip():
+                # Nothing is left after stripping the protocol (for example
+                # the value was only 'http://').
+                invalid_format_indicators.append(indicator_value)
+                continue
+            push_value = _compute_push_value(sanitized_value, indicator_type)
 
             # Validate indicators based on match type
             ioc_valid = (
@@ -1576,43 +1744,58 @@ class NetskopePlugin(PluginBase):
                 invalid_format_indicators.append(indicator_value)
                 continue
 
+            if push_value in push_value_to_raw:
+                # Same value is already queued in this run (for example
+                # 'http://a.com' and 'https://a.com' with the protocol
+                # stripped). Push it once and remember every raw indicator.
+                push_value_to_raw[push_value].append(indicator_value)
+                merged_duplicate_count += 1
+                if sanitized_value != indicator_value:
+                    sanitized_count += 1
+                continue
+
             already_exists = push_value in existing_values_set
             if not already_exists and new_count >= max_shareable:
                 limit_exceeded_indicators.append(indicator_value)
                 continue
 
             indicators_to_push.append(push_value)
-            push_value_to_raw[push_value] = indicator_value
+            push_value_to_raw[push_value] = [indicator_value]
+            if sanitized_value != indicator_value:
+                sanitized_count += 1
             if not already_exists:
                 new_count += 1
 
         limit_exceeded_count = len(limit_exceeded_indicators)
         limit_msg = ""
         if limit_exceeded_count > 0:
+            tenant_limit_msg = (
+                f" Skipping {limit_exceeded_count} indicators because the "
+                f"'Max Destination Profile Values per Tenant' of "
+                f"{tenant_total_limit} values is reached."
+            )
             if match_type in ["sensitive", "insensitive"]:
                 if (
-                    usage_stats["total_exact_available"]
+                    usage_stats["total_available"]
                     <= usage_stats["profile_available"]
                 ):
-                    limit_msg = (
-                        f" Skipping {limit_exceeded_count} indicators "
-                        "due to total Destination Profile limit of "
-                        "300000 values in Exact type profiles "
-                        "on the Netskope Tenant has been reached."
-                    )
+                    limit_msg = tenant_limit_msg
                 else:
                     limit_msg = (
                         f" Skipping {limit_exceeded_count} indicators "
-                        "due to Destination Profile limit of "
-                        "100000 values in a single Exact type profile "
-                        "on the Netskope Tenant has been reached."
+                        "because the 'Exact Match Value Limit per Profile' "
+                        f"of {exact_profile_limit} values is reached."
                     )
+            elif (
+                usage_stats["total_available"]
+                <= usage_stats["total_regex_available"]
+            ):
+                limit_msg = tenant_limit_msg
             else:
                 limit_msg = (
                     f" Skipping {limit_exceeded_count} indicators "
-                    "due to total Destination Profile limit of "
-                    "1000 regex values in Regex type profiles "
-                    "on the Netskope Tenant has been reached."
+                    "because the 'RegEx Value Limit per Tenant' of "
+                    f"{regex_total_limit} values is reached."
                 )
 
         if not indicators_to_push and total_indicators > 0:
@@ -1672,6 +1855,16 @@ class NetskopePlugin(PluginBase):
         )
         if limit_msg:
             logger_msg += limit_msg
+        if sanitized_count:
+            logger_msg += (
+                f" Removed the protocol or the trailing '/' from "
+                f"{sanitized_count} indicator(s) before sharing."
+            )
+        if merged_duplicate_count:
+            logger_msg += (
+                f" Merged {merged_duplicate_count} indicator(s) that "
+                "became duplicates after removing the protocol."
+            )
         if skip_invalid_type:
             logger_msg += (
                 f" Skipping {len(skip_invalid_type)} indicators "
@@ -1737,8 +1930,38 @@ class NetskopePlugin(PluginBase):
                         set(skip_invalid_type + ipv6_indicators)
                     )
                     upfront_failed = list(
-                        set(invalid_format_indicators + limit_exceeded_indicators)
+                        set(
+                            invalid_format_indicators
+                            + limit_exceeded_indicators
+                        )
                     )
+                    # A successful early return means the tenant refused
+                    # every value of the create. Its failed_iocs hold the
+                    # values as sent (sanitized, CIDR:/RANGE: prefixed), so
+                    # map them back to the indicator values and tag them
+                    # like the values refused in the other requests.
+                    refused_raw = []
+                    if create_result.success:
+                        for value in create_result.failed_iocs or []:
+                            refused_raw.extend(
+                                push_value_to_raw.get(value, [value])
+                            )
+                        refused_raw = list(set(refused_raw))
+                        if "failed_iocs" in PushResult.model_fields:
+                            create_result.failed_iocs = refused_raw
+                    if enable_tagging and refused_raw:
+                        refused_not_ipv6 = [
+                            value
+                            for value in refused_raw
+                            if not self.netskope_helper.is_valid_ipv6(value)
+                        ]
+                        if refused_not_ipv6:
+                            self._add_and_remove_tags(
+                                refused_not_ipv6, add_tag="Invalid host"
+                            )
+                        self._add_and_remove_tags(
+                            refused_raw, add_tag="Unshared"
+                        )
                     if upfront_skipped or upfront_failed:
                         if enable_tagging:
                             self._add_and_remove_tags(
@@ -1803,7 +2026,11 @@ class NetskopePlugin(PluginBase):
                             )
                         ),
                     )
-                existing_count = len(existing_values)
+                # A new profile has no values from before this push. When
+                # the profile was read again to find its id, the values it
+                # holds are the ones the create just wrote; they are
+                # already counted as shared, not as "already exist".
+                existing_count = 0
 
             if profile_exists or append_queue:
                 if not profile_id:
@@ -1833,6 +2060,10 @@ class NetskopePlugin(PluginBase):
                     verify=self.ssl_validation,
                     proxies=self.proxy,
                     apply_pending_changes=apply_pending_changes,
+                    profile_type=match_type,
+                    # Not after a create: existing_values does not hold
+                    # the values the create just wrote.
+                    use_bulk_patch=profile_exists and existing_values_complete,
                 )
                 (
                     invalid_append,
@@ -1851,7 +2082,10 @@ class NetskopePlugin(PluginBase):
             # back to the raw value before being used for tagging or
             # reported as failed_iocs.
             def _to_raw(values):
-                return [push_value_to_raw.get(v, v) for v in values]
+                raw_values = []
+                for v in values:
+                    raw_values.extend(push_value_to_raw.get(v, [v]))
+                return raw_values
 
             invalid_indicators = _to_raw(invalid_indicators)
             unshared_indicators = _to_raw(unshared_indicators)
@@ -1935,6 +2169,476 @@ class NetskopePlugin(PluginBase):
             )
             return PushResult(success=False, message=str(e))
 
+    def _push_network_profile(
+        self,
+        indicators: List[Indicator],
+        profile_name: str,
+        new_profile_description: str,
+        apply_pending_changes: str,
+        enable_tagging: bool,
+        per_profile_limit: int = NETWORK_PROFILE_PER_PROFILE_LIMIT,
+        tenant_limit: int = NETWORK_PROFILE_TENANT_TOTAL_LIMIT,
+        default_value: str = NETWORK_PROFILE_EMPTY_PLACEHOLDER,
+        skip_excess_ips: str = "No",
+    ) -> PushResult:
+        """Share IP indicators to a network profile group on the tenant.
+
+        IPv4/IPv6 addresses, CIDR blocks and ranges are shared. The group
+        is the named profile and its roll-over profiles '<name> 2',
+        '<name> 3' and so on. Values already in the group are not sent
+        again. The profiles are filled in order. When they are full, the
+        rest go into new roll-over profiles, unless 'Skip Excess IPs' is
+        'Yes'. The named profile is created when it does not exist.
+        Each profile is written with one request that holds its full value
+        list (current values plus new ones). A profile takes values up to
+        'Value Limit per Profile' or what fits one request body, whichever
+        comes first. Values written by others between the fetch and the
+        write can be lost.
+
+        Args:
+            indicators (List[Indicator]): Indicators to share.
+            profile_name (str): Network profile name (the group's name).
+            new_profile_description (str): Description used when a
+                profile is created.
+            apply_pending_changes (str): 'Yes' to apply pending changes of
+                a profile and try again.
+            enable_tagging (bool): Tag unshared indicators.
+            per_profile_limit (int): Values one profile can hold.
+            tenant_limit (int): Values all profiles together can hold.
+            default_value (str): Placeholder written by a retraction that
+                empties a profile. It is replaced by real values.
+            skip_excess_ips (str): 'Yes' to not create roll-over profiles.
+
+        Returns:
+            PushResult: Result of the push.
+        """
+        helper = self.netskope_helper
+        indicators = list(indicators)
+        if not indicators:
+            log_msg = "No indicators to share to the Network Profile."
+            self.logger.info(f"{self.log_prefix}: {log_msg}")
+            return helper.return_push_result(success=True, message=log_msg)
+
+        ip_types = {
+            IndicatorType.IPV4,
+            IndicatorType.IPV6,
+            getattr(IndicatorType, "IPV4_CIDR", None),
+            getattr(IndicatorType, "IPV6_CIDR", None),
+        }
+        ip_types.discard(None)
+        skipped_iocs = []
+        invalid_iocs = []
+        # Value sent to the tenant -> raw indicator value(s). Several raw
+        # values can give the same value, for example '1.1.1.1 - 1.1.1.9'
+        # and '1.1.1.1-1.1.1.9'.
+        value_to_raw = {}
+        for indicator in indicators:
+            if (
+                indicator.type not in ip_types
+                and indicator.type != IndicatorType.URL
+            ):
+                skipped_iocs.append(indicator.value)
+                continue
+            value = helper.format_network_profile_value(indicator.value)
+            if value is None:
+                if (
+                    indicator.type == IndicatorType.URL
+                    or helper.is_mask_cidr(indicator.value)
+                ):
+                    # A URL that is not an IP, CIDR or range, or a CIDR
+                    # with a netmask (the tenant refuses it).
+                    skipped_iocs.append(indicator.value)
+                else:
+                    invalid_iocs.append(indicator.value)
+                continue
+            value_to_raw.setdefault(value, []).append(indicator.value)
+
+        def _to_raw(values) -> List[str]:
+            raw_values = []
+            for value in values:
+                raw_values.extend(value_to_raw.get(value, [value]))
+            return raw_values
+
+        def _finish(
+            shared_values: List[str], failed_values: List[str], message: str
+        ) -> PushResult:
+            shared_raw = _to_raw(shared_values)
+            failed_raw = list(set(invalid_iocs + _to_raw(failed_values)))
+            skipped_raw = list(set(skipped_iocs))
+            if shared_raw:
+                self._add_and_remove_tags(shared_raw, remove_tag="Unshared")
+            if enable_tagging and (failed_raw or skipped_raw):
+                self._add_and_remove_tags(
+                    list(set(failed_raw + skipped_raw)), add_tag="Unshared"
+                )
+            return helper.return_push_result(
+                success=True,
+                message=message,
+                failed_iocs=failed_raw,
+                skipped_iocs=skipped_raw,
+            )
+
+        skip_msg = ""
+        if skipped_iocs:
+            skip_msg += (
+                f" Skipping {len(skipped_iocs)} indicator(s) that are not "
+                "an IP address, IP range or CIDR such as 10.0.0.0/8."
+            )
+        if invalid_iocs:
+            skip_msg += (
+                f" Skipping {len(invalid_iocs)} indicator(s) with an "
+                "invalid IP value."
+            )
+        if not value_to_raw:
+            log_msg = (
+                f"Out of {len(indicators)}, no indicators can be shared to "
+                f"the Network Profile '{profile_name}'.{skip_msg}"
+            )
+            self.logger.info(f"{self.log_prefix}: {log_msg}")
+            return _finish([], [], log_msg)
+
+        tenant_name = self.tenant.parameters.get("tenantName").strip()
+        headers = {
+            "Netskope-API-Token": resolve_secret(
+                self.tenant.parameters.get("v2token")
+            )
+        }
+        common = {
+            "headers": headers,
+            "tenant_name": tenant_name,
+            "verify": self.ssl_validation,
+            "proxies": self.proxy,
+        }
+        values = list(value_to_raw)
+        try:
+            # Only the group's profiles are fetched with their values.
+            profiles = self._get_network_profiles(
+                is_values_required=True, name_contains=profile_name
+            )
+            members = helper.ordered_network_profile_group(
+                profiles, profile_name, default_value
+            )
+            base = next((m for m in members if m["number"] == 1), None)
+            if base and (
+                base["status"] == NETWORK_PROFILE_STATUS_PENDING_DELETE
+            ):
+                log_msg = (
+                    f"Network Profile '{profile_name}' is waiting to be "
+                    "deleted on the Netskope Tenant, so indicators cannot be "
+                    "shared to it."
+                )
+                self.logger.error(
+                    message=f"{self.log_prefix}: {log_msg}",
+                    resolution=(
+                        "Apply or cancel the pending delete of Network "
+                        f"Profile '{profile_name}' on the Netskope Tenant, "
+                        "or select another profile in the action."
+                    ),
+                )
+                return _finish([], values, log_msg)
+            # A roll-over profile waiting to be deleted is not written to,
+            # but it still has its name, so its number is not reused.
+            taken_numbers = {m["number"] for m in members}
+            writable = [
+                m
+                for m in members
+                if m["status"] != NETWORK_PROFILE_STATUS_PENDING_DELETE
+            ]
+            waiting = [m["name"] for m in members if m not in writable]
+            if waiting:
+                self.logger.info(
+                    f"{self.log_prefix}: Skipping {len(waiting)} Network "
+                    "Profile(s) that are waiting to be deleted on the "
+                    f"Netskope Tenant: {', '.join(waiting)}."
+                )
+
+            in_group = set()
+            for member in writable:
+                in_group.update(member["real_values"])
+            already_present = [v for v in values if v in in_group]
+            new_values = [v for v in values if v not in in_group]
+
+            def _count(profile: Dict) -> int:
+                count = profile.get("values_count")
+                if isinstance(count, int):
+                    return count
+                return len(profile.get("values") or [])
+
+            def _placeholder_only(member: Dict) -> bool:
+                return bool(member["values"]) and not member["real_values"]
+
+            # The tenant-wide total needs every profile, but only its
+            # value count, so this fetch carries no values.
+            all_profiles = self._get_network_profiles()
+            tenant_room = tenant_limit - sum(
+                _count(profile) for profile in all_profiles.values()
+            )
+            for member in writable:
+                if _placeholder_only(member):
+                    # The placeholder is replaced, so its slot is free.
+                    tenant_room += len(member["values"])
+
+            group_label = f"Network Profile '{profile_name}'"
+            self.logger.info(
+                f"{self.log_prefix}: Out of {len(indicators)} indicator(s), "
+                f"attempting to share {len(_to_raw(new_values))} "
+                f"indicator(s) to the {group_label} and its roll-over "
+                f"profiles. {len(_to_raw(already_present))} indicator(s) "
+                f"are already on them.{skip_msg}"
+            )
+
+            shared = []
+            failed = []
+            # Profiles whose request the tenant refused because of a value.
+            refused_requests = []
+            # Values not shared because of a limit, and why.
+            not_placed = []
+            not_placed_msg = ""
+            added_counts = {}
+            create_state = {"count_error": False}
+
+            def _add_to_member(member: Dict, chunk: List[str]) -> str:
+                """Add values to an existing profile. Returns how it ended.
+
+                The profile is written with one request that holds its
+                current values (without the placeholder) and the new ones.
+                """
+                name = member["name"]
+                outcome = helper.replace_network_profile_values(
+                    profile_id=member["id"],
+                    profile_name=name,
+                    values=member["real_values"] + chunk,
+                    apply_pending_changes=apply_pending_changes,
+                    **common,
+                )
+                if outcome != "ok":
+                    # Nothing was written to this profile.
+                    failed.extend(chunk)
+                    if outcome == "invalid":
+                        refused_requests.append(name)
+                    return outcome
+                shared.extend(chunk)
+                added_counts[name] = added_counts.get(name, 0) + len(chunk)
+                member["real_values"] = member["real_values"] + chunk
+                member["values"] = list(member["real_values"])
+                return "ok"
+
+            def _create_member(
+                name: str, chunk: List[str]
+            ) -> Tuple[str, List[str]]:
+                """Create a profile with values.
+
+                Returns how it ended, and the values that did not fit the
+                request body (they go into the next profile).
+                """
+                result = helper.create_network_profile(
+                    profile_name=name,
+                    description=(
+                        new_profile_description or "Created from Netskope CE."
+                    ),
+                    values=chunk,
+                    **common,
+                )
+                create_state["count_error"] = result.get("count_error", False)
+                if result["outcome"] != "ok":
+                    # Nothing was written: the profile was not created.
+                    if result["outcome"] == "limit":
+                        not_placed.extend(chunk)
+                    else:
+                        failed.extend(chunk)
+                        if result["outcome"] == "invalid":
+                            refused_requests.append(name)
+                    return result["outcome"], []
+                shared.extend(result["sent"])
+                added_counts[name] = len(result["sent"])
+                return "ok", list(result["overflow"])
+
+            tenant_limit_msg = (
+                "the 'Value Limit per Tenant' of "
+                f"{tenant_limit} values is reached. If Netskope has raised "
+                "this limit for your tenant, update the parameter in the "
+                "action."
+            )
+            index = 0
+            stopped = ""
+            # STEP 1: fill the profiles that exist, in order.
+            for member in writable:
+                if index >= len(new_values) or stopped:
+                    break
+                if tenant_room <= 0:
+                    break
+                used = 0 if _placeholder_only(member) else len(
+                    member["values"]
+                )
+                take = min(
+                    per_profile_limit - used,
+                    tenant_room,
+                    len(new_values) - index,
+                )
+                if take <= 0:
+                    continue
+                # Only what fits one request body goes to this profile; the
+                # rest goes to the next one.
+                chunk, _ = helper.fit_network_profile_values(
+                    new_values[index:index + take],
+                    {"values": member["real_values"]},
+                )
+                if not chunk:
+                    continue
+                index += len(chunk)
+                before = len(shared)
+                outcome = _add_to_member(member, chunk)
+                tenant_room -= len(shared) - before
+                if outcome == "limit":
+                    stopped = "limit"
+                    not_placed_msg = (
+                        f" The Netskope Tenant refused more values for "
+                        f"Network Profile '{member['name']}' because a "
+                        "limit is reached, so the remaining values were not "
+                        "shared."
+                    )
+                elif outcome == "error":
+                    stopped = "error"
+                    not_placed_msg = (
+                        " Stopped after errors while adding values to "
+                        f"Network Profile '{member['name']}', so the "
+                        "remaining values were not shared."
+                    )
+
+            # STEP 2: put the rest into new profiles.
+            remaining = new_values[index:]
+            if remaining and not stopped:
+                need_base = base is None
+                next_number = max(taken_numbers | {1}) + 1
+                while remaining:
+                    if tenant_room <= 0:
+                        not_placed.extend(remaining)
+                        not_placed_msg = (
+                            f" {len(_to_raw(remaining))} indicator(s) were "
+                            f"not shared because {tenant_limit_msg}"
+                        )
+                        remaining = []
+                        break
+                    if not need_base and skip_excess_ips == "Yes":
+                        not_placed.extend(remaining)
+                        not_placed_msg = (
+                            f" {len(_to_raw(remaining))} indicator(s) were "
+                            "not shared because the profiles are full and "
+                            "'Skip Excess "
+                            "IPs' is 'Yes', so no roll-over profile is "
+                            "created."
+                        )
+                        remaining = []
+                        break
+                    if need_base:
+                        name = profile_name
+                    else:
+                        name = f"{profile_name} {next_number}"
+                    take = min(per_profile_limit, tenant_room, len(remaining))
+                    chunk, remaining = remaining[:take], remaining[take:]
+                    if not need_base:
+                        self.logger.info(
+                            f"{self.log_prefix}: The profiles of the "
+                            f"{group_label} are full. Creating the roll-over "
+                            f"profile '{name}' for {len(_to_raw(chunk))} "
+                            "indicator(s)."
+                        )
+                    before = len(shared)
+                    outcome, overflow = _create_member(name, chunk)
+                    tenant_room -= len(shared) - before
+                    # Values that did not fit the create request go into
+                    # the next profile.
+                    remaining = overflow + remaining
+                    if need_base:
+                        need_base = False
+                    else:
+                        next_number += 1
+                    if outcome == "ok":
+                        continue
+                    # The tenant refused or failed the create. Do not try
+                    # more profiles: the values have nowhere to go.
+                    not_placed.extend(remaining)
+                    if outcome == "limit":
+                        reason = (
+                            "it already has its most network profiles"
+                            if create_state["count_error"]
+                            else "a limit is reached"
+                        )
+                        not_placed_msg = (
+                            " The Netskope Tenant refused to create Network "
+                            f"Profile '{name}' because {reason}, so "
+                            f"{len(_to_raw(not_placed))} indicator(s) were "
+                            "not shared."
+                        )
+                    elif remaining:
+                        not_placed_msg = (
+                            f" Could not create Network Profile '{name}', so "
+                            f"the {len(_to_raw(remaining))} indicator(s) "
+                            "after it were not shared."
+                        )
+                    remaining = []
+                    break
+            elif remaining:
+                not_placed.extend(remaining)
+
+            failed.extend(not_placed)
+            result_msg = (
+                f"Shared {len(_to_raw(shared + already_present))} out of "
+                f"{len(indicators)} indicator(s) to the {group_label} and "
+                "its roll-over profiles"
+            )
+            if added_counts:
+                result_msg += " (values added: " + ", ".join(
+                    f"'{name}': {count}"
+                    for name, count in added_counts.items()
+                ) + ")"
+            result_msg += (
+                f". {len(_to_raw(already_present))} of them were already on "
+                "the profiles."
+            )
+            api_failed = len(
+                _to_raw(set(failed) - set(not_placed))
+            )
+            if api_failed > 0:
+                result_msg += f" Could not share {api_failed} indicator(s)"
+                if refused_requests:
+                    result_msg += (
+                        " (the Netskope Tenant refused a value in the "
+                        "request for "
+                        + ", ".join(f"'{n}'" for n in refused_requests)
+                        + ", so the whole request failed)"
+                    )
+                result_msg += "."
+            result_msg += not_placed_msg
+            if not_placed and not not_placed_msg:
+                result_msg += (
+                    f" {len(_to_raw(not_placed))} indicator(s) were not "
+                    "shared because a limit is reached."
+                )
+            result_msg += skip_msg
+            self.logger.info(f"{self.log_prefix}: {result_msg}")
+            return _finish(shared + already_present, failed, result_msg)
+        except Exception as err:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Error occurred while sharing "
+                    f"indicators to the Network Profile '{profile_name}'. "
+                    f"Error: {err}"
+                ),
+                details=re.sub(
+                    r"token=([0-9a-zA-Z]*)",
+                    "token=********&",
+                    traceback.format_exc(),
+                ),
+                error_code="CTE_1071",
+                resolution=(
+                    "Check the details of this error and that the Netskope "
+                    "Tenant is reachable. The indicators are shared again "
+                    "in the next sharing cycle."
+                ),
+            )
+            return PushResult(success=False, message=str(err))
+
     def _push_malsites(
         self,
         indicators: List[Indicator],
@@ -1944,6 +2648,7 @@ class NetskopePlugin(PluginBase):
         default_url: str,
         enable_tagging: bool,
         is_retraction: bool = False,
+        max_count: int = DEFAULT_URL_LIST_COUNT_LIMIT,
     ) -> PushResult:
         """
         Pushes malsite indicators to a URL list in Netskope.
@@ -1984,7 +2689,7 @@ class NetskopePlugin(PluginBase):
                 IndicatorType.DOMAIN,
                 IndicatorType.FQDN,
             ],
-            max_len=MAX_PUSH_INDICATORS,
+            max_len=max_count,
             max_size=max_size,
         )
 
@@ -2028,14 +2733,17 @@ class NetskopePlugin(PluginBase):
             if not is_retraction:
                 self.logger.info(
                     f"{self.log_prefix}: Out of {total_indicators}, "
-                    f"attempting to push {indicators_to_push_count} indicator(s) "
-                    f"to Netskope URL list. Skipping {len(skip_count_invalid_urls)} "
-                    "indicators due to being of unsupported type, "
+                    f"attempting to push {indicators_to_push_count} "
+                    "indicator(s) to Netskope URL list. Skipping "
+                    f"{len(skip_count_invalid_urls)} indicator(s) due to "
+                    "being of unsupported type, "
                     f"Skipping {len(invalid_cidr_urls)} indicator(s) due to "
                     "being an invalid CIDR, "
-                    f"Skipping {remaining_count} indicator(s) due to exceeding "
-                    f"the maximum size of {max_size // BYTES_TO_MB} MB "
-                    f"or {MAX_PUSH_INDICATORS} indicators."
+                    f"Skipping {remaining_count} indicator(s) due to "
+                    "exceeding "
+                    f"the 'List Size' of {max_size // BYTES_TO_MB} MB "
+                    f"or the 'URL List Value Limit' of {max_count} "
+                    "indicators."
                 )
             url_lists = self.get_url_lists(is_retraction=is_retraction)
             if list_name not in url_lists:
@@ -2342,6 +3050,10 @@ class NetskopePlugin(PluginBase):
                 max_size=action_dict.get("max_url_list_cap") * BYTES_TO_MB,
                 default_url=action_dict.get("default_url", "").strip(),
                 enable_tagging=enable_tagging == "yes",
+                max_count=self.netskope_helper.resolve_limit(
+                    action_dict.get("max_url_list_count"),
+                    DEFAULT_URL_LIST_COUNT_LIMIT,
+                ),
             )
         elif action_value == "file":
             token = resolve_secret(self.tenant.parameters.get("token"))
@@ -2364,6 +3076,10 @@ class NetskopePlugin(PluginBase):
                     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",  # noqa
                 ),
                 auth_token=token,
+                max_count=self.netskope_helper.resolve_limit(
+                    action_dict.get("max_file_hash_count"),
+                    DEFAULT_FILE_HASH_COUNT_LIMIT,
+                ),
             )
         elif action_value == "private_app":
             protocols = action_dict.get("protocol", [])
@@ -2387,6 +3103,10 @@ class NetskopePlugin(PluginBase):
                 use_publisher_dns=use_publisher_dns,
                 enable_tagging=enable_tagging == "yes",
                 default_url=action_dict.get("default_url", "").strip(),
+                max_hosts=self.netskope_helper.resolve_limit(
+                    action_dict.get("max_private_app_hosts"),
+                    DEFAULT_PRIVATE_APP_HOST_LIMIT,
+                ),
             )
         elif action_value == "destination_profile":
             profile_name = action_dict.get("destination_profile_name")
@@ -2401,6 +3121,13 @@ class NetskopePlugin(PluginBase):
                 "apply_pending_changes", "No"
             )
             enable_tagging = enable_tagging == "yes"
+            sanitize_pattern = (
+                self.netskope_helper.build_sanitize_protocol_pattern(
+                    action_dict.get("sanitize_protocols") or [],
+                    action_dict.get("sanitize_custom_protocol") or "",
+                )
+            )
+            resolve_limit = self.netskope_helper.resolve_limit
             return self._push_destination_profile(
                 indicators=indicators,
                 profile_name=profile_name,
@@ -2408,6 +3135,19 @@ class NetskopePlugin(PluginBase):
                 match_type=match_type,
                 apply_pending_changes=apply_pending_changes,
                 enable_tagging=enable_tagging,
+                sanitize_pattern=sanitize_pattern,
+                exact_profile_limit=resolve_limit(
+                    action_dict.get("exact_match_profile_limit"),
+                    DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT,
+                ),
+                tenant_total_limit=resolve_limit(
+                    action_dict.get("exact_match_total_limit"),
+                    DESTINATION_PROFILE_EXACT_TOTAL_LIMIT,
+                ),
+                regex_total_limit=resolve_limit(
+                    action_dict.get("regex_total_limit"),
+                    DESTINATION_PROFILE_REGEX_TOTAL_LIMIT,
+                ),
             )
         elif action_value == "dns_profile":
             selected_profile = action_dict.get("dns_profile_name", "")
@@ -2428,6 +3168,37 @@ class NetskopePlugin(PluginBase):
                 action_params=action_dict,
                 enable_tagging=enable_tagging == "yes",
             )
+        elif action_value == "network_profile":
+            profile_name = action_dict.get("network_profile_name", "")
+            if profile_name == "create":
+                profile_name = (
+                    action_dict.get("new_profile_name") or ""
+                ).strip()
+            resolve_limit = self.netskope_helper.resolve_limit
+            return self._push_network_profile(
+                indicators=indicators,
+                profile_name=profile_name,
+                new_profile_description=(
+                    action_dict.get("new_profile_description") or ""
+                ).strip(),
+                apply_pending_changes=action_dict.get(
+                    "apply_pending_changes", "No"
+                ),
+                enable_tagging=enable_tagging == "yes",
+                per_profile_limit=resolve_limit(
+                    action_dict.get("network_profile_value_limit"),
+                    NETWORK_PROFILE_PER_PROFILE_LIMIT,
+                ),
+                tenant_limit=resolve_limit(
+                    action_dict.get("network_profile_total_limit"),
+                    NETWORK_PROFILE_TENANT_TOTAL_LIMIT,
+                ),
+                default_value=(
+                    (action_dict.get("default_value") or "").strip()
+                    or NETWORK_PROFILE_EMPTY_PLACEHOLDER
+                ),
+                skip_excess_ips=action_dict.get("skip_excess_ips") or "No",
+            )
 
     def _push_dns_profile(
         self,
@@ -2442,7 +3213,7 @@ class NetskopePlugin(PluginBase):
         Looks up the profile; if it doesn't exist, sends a single
         combined create payload (POST) carrying the profile config and
         as many filtered domains as fit under the
-        DNS_PROFILE_PAYLOAD_LIMIT. If the profile exists, builds a
+        'Profile Size' parameter. If the profile exists, builds a
         minimal PATCH payload containing only the fields being updated
         and packs the new domains into the matching list under the
         same byte budget.
@@ -2514,7 +3285,16 @@ class NetskopePlugin(PluginBase):
             )
 
         existing_profile = self._get_dns_profile_by_name(profile_name)
-        budget = DNS_PROFILE_PAYLOAD_LIMIT - DNS_PROFILE_PAYLOAD_SAFETY_BUFFER
+        profile_size_mb = min(
+            self.netskope_helper.resolve_limit(
+                action_params.get("max_dns_profile_size"),
+                DEFAULT_DNS_PROFILE_SIZE_MB,
+            ),
+            MAX_DNS_PROFILE_SIZE_MB,
+        )
+        budget = (
+            profile_size_mb * BYTES_TO_MB - DNS_PROFILE_PAYLOAD_SAFETY_BUFFER
+        )
 
         if not existing_profile:
             body = self.netskope_helper.build_dns_profile_create_body(
@@ -2540,10 +3320,34 @@ class NetskopePlugin(PluginBase):
             )
             log_action = f"updating DNS profile '{profile_name}'"
 
+        # Domains that are already in the matching list entry are not
+        # sent again. The tenant keeps only one copy anyway, and sending
+        # them again would use up the size budget and report them as
+        # skipped even though they are on the profile.
+        already_present: List[str] = []
+        if existing_profile:
+            target_entries = body.get("domain_config", {}).get(list_key, [])
+            existing_names = (
+                set(target_entries[-1].get("domain_names", []))
+                if target_entries
+                else set()
+            )
+            already_present = [
+                domain for domain in valid_domains if domain in existing_names
+            ]
+        already_present_set = set(already_present)
+        new_domains = list(
+            dict.fromkeys(
+                domain
+                for domain in valid_domains
+                if domain not in already_present_set
+            )
+        )
+
         accepted, skipped = self.netskope_helper.pack_domains_within_budget(
             body=body,
             list_key=list_key,
-            candidate_domains=valid_domains,
+            candidate_domains=new_domains,
             budget_bytes=budget,
         )
         failed_iocs.update(skipped)
@@ -2561,12 +3365,42 @@ class NetskopePlugin(PluginBase):
             if list_entries and not list_entries[-1].get("domain_names"):
                 list_entries.pop()
 
-        if not accepted:
-            log_msg = (
-                f"DNS profile API payload size limit reached for {list_key_label}"
-                f" before any domains could be added; skipping all "
-                f"{len(skipped)} domain(s)."
+        if already_present:
+            self._add_and_remove_tags(already_present, remove_tag="Unshared")
+            self._add_and_remove_tags(
+                already_present, remove_tag="Invalid host"
             )
+        # Other profile settings (security categories, sinkhole IP, block
+        # all) are still updated when every domain is already there.
+        other_changes = bool(existing_profile) and any(
+            key != list_key for key in body.get("domain_config", {})
+        )
+        if not new_domains and not other_changes:
+            log_msg = (
+                f"All {len(already_present)} domain(s) are already on the "
+                f"{list_key_label} of DNS profile '{profile_name}'. "
+                "Nothing to update."
+            )
+            self.logger.info(f"{self.log_prefix}: {log_msg}")
+            return self.netskope_helper.return_push_result(
+                success=True,
+                message=log_msg,
+                failed_iocs=list(failed_iocs),
+                skipped_iocs=list(skipped_iocs),
+            )
+
+        if new_domains and not accepted:
+            log_msg = (
+                "DNS profile API payload size limit reached for "
+                f"{list_key_label} before any domains could be added; "
+                "skipping all "
+                f"{len(skipped)} new domain(s)."
+            )
+            if already_present:
+                log_msg += (
+                    f" {len(already_present)} domain(s) are already on the "
+                    "profile."
+                )
             self.logger.info(f"{self.log_prefix}: {log_msg}")
             return self.netskope_helper.return_push_result(
                 success=True,
@@ -2578,13 +3412,13 @@ class NetskopePlugin(PluginBase):
         self.logger.info(
             f"{self.log_prefix}: Out of {total_indicators}, "
             f"attempting to push {len(accepted)} domain(s) "
-            f"to Netskope. Skipping {not_supported_total} "
+            f"to Netskope. {len(already_present)} domain(s) are already "
+            f"on the profile. Skipping {not_supported_total} "
             "indicator(s) due to being of unsupported type, "
             f"Skipping {invalid_domains_total} indicator(s) due "
             "to being invalid Domain/FQDN, "
             f"Skipping {len(skipped)} domain(s) due to exceeding "
-            "the DNS profile API payload size limit of "
-            f"{DNS_PROFILE_PAYLOAD_LIMIT / BYTES_TO_MB} MB."
+            f"the 'Profile Size' of {profile_size_mb} MB."
         )
 
         headers = {
@@ -2671,6 +3505,7 @@ class NetskopePlugin(PluginBase):
         enable_tagging: bool,
         default_file_hash,
         auth_token: str,
+        max_count: int = DEFAULT_FILE_HASH_COUNT_LIMIT,
     ):
         """
         Pushes a list of malware indicators to Netskope.
@@ -2701,7 +3536,7 @@ class NetskopePlugin(PluginBase):
         ) = self.make_batch(
             indicators,
             [IndicatorType.MD5, IndicatorType.SHA256],
-            max_len=MAX_PUSH_INDICATORS,
+            max_len=max_count,
             max_size=max_size,
         )
         try:
@@ -2745,8 +3580,9 @@ class NetskopePlugin(PluginBase):
                 f"to Netskope. Skipping {len(skip_count_invalid_hashes)} "
                 "indicators due to being invalid hash(es),"
                 f"Skipping {remaining_count} hash(es) due to "
-                f"exceeding the maximum size of {max_size // BYTES_TO_MB} MB "
-                f"or {MAX_PUSH_INDICATORS} indicators."
+                f"exceeding the 'List Size' of {max_size // BYTES_TO_MB} MB "
+                f"or the 'File Hash List Value Limit' of {max_count} "
+                "indicators."
             )
             data = {
                 "name": list_name,
@@ -2928,6 +3764,239 @@ class NetskopePlugin(PluginBase):
             )
             raise NetskopeThreatExchangeException(error_message)
         return True
+
+    def _validate_sanitize_protocol(
+        self, sanitize_protocols, custom_protocols
+    ) -> Union[ValidationResult, None]:
+        """Validate the Sanitize Protocol action parameters.
+
+        Rules: an empty selection means sanitization is off. 'Any' cannot
+        be combined with other options. 'Custom Protocol' needs at least
+        one valid protocol name in 'Sanitize URL with Custom Protocol';
+        that field is ignored when 'Custom Protocol' is not selected.
+
+        Args:
+            sanitize_protocols (list): Selected protocol values.
+            custom_protocols (str): Comma-separated custom protocol names.
+
+        Returns:
+            ValidationResult if the values are invalid, otherwise None.
+        """
+        field_name = "Sanitize Protocol (Select Protocol to strip)"
+        if validation_result := self._validate_parameters(
+            parameter_type="action",
+            field_name=field_name,
+            field_value=sanitize_protocols,
+            field_type=list,
+            allowed_values=SANITIZE_PROTOCOL_OPTIONS,
+            is_required=False,
+        ):
+            return validation_result
+
+        if (
+            SANITIZE_PROTOCOL_ANY in sanitize_protocols
+            and len(sanitize_protocols) > 1
+        ):
+            err_msg = (
+                f"'Any' cannot be combined with other options in "
+                f"'{field_name}'."
+            )
+            self.logger.error(
+                message=f"{self.log_prefix}: {VALIDATION_ERROR_MSG}{err_msg}",
+                resolution=(
+                    "Select only 'Any', or remove 'Any' and select the "
+                    "specific protocols. 'Any' already removes every "
+                    "protocol, so it is not needed with other options, "
+                    "including 'Custom Protocol'."
+                ),
+            )
+            return ValidationResult(success=False, message=err_msg)
+
+        if SANITIZE_PROTOCOL_CUSTOM not in sanitize_protocols:
+            # The custom protocol field is ignored in this case.
+            return None
+
+        custom_field_name = "Sanitize URL with Custom Protocol"
+        if validation_result := self._validate_parameters(
+            parameter_type="action",
+            field_name=custom_field_name,
+            field_value=custom_protocols,
+            field_type=str,
+        ):
+            return validation_result
+        valid_protocols, invalid_protocols = (
+            self.netskope_helper.parse_custom_protocols(custom_protocols)
+        )
+        if invalid_protocols or not valid_protocols:
+            err_msg = (
+                f"Invalid protocol name provided in '{custom_field_name}'."
+            )
+            if invalid_protocols:
+                err_msg += (
+                    f" Invalid value(s): {', '.join(invalid_protocols)}."
+                )
+            self.logger.error(
+                message=f"{self.log_prefix}: {VALIDATION_ERROR_MSG}{err_msg}",
+                resolution=(
+                    "Provide comma-separated protocol names only, without "
+                    "'://'. A name must start with a letter and can contain "
+                    "letters, digits, '+', '.' and '-'. Example: hxxp, hxxps"
+                ),
+            )
+            return ValidationResult(success=False, message=err_msg)
+        return None
+
+    def _validate_network_profile_action(
+        self, action: Action
+    ) -> Union[ValidationResult, None]:
+        """Validate the Add to Network Profile action parameters.
+
+        The limit parameters are checked in _validate_action_limits.
+
+        Args:
+            action (Action): Action to validate.
+
+        Returns:
+            Union[ValidationResult, None]: A failed result, or None when
+                the parameters are valid.
+        """
+        try:
+            network_profiles = self._get_network_profiles()
+        except Exception as err:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Error occurred while fetching "
+                    "network profiles to validate the action. "
+                    f"Error: {err}"
+                ),
+                details=traceback.format_exc(),
+                resolution=(
+                    "Check that the Netskope Tenant is reachable and that "
+                    "the V2 API token has access to the "
+                    "/api/v2/profiles/networks endpoint, then save the "
+                    "action again."
+                ),
+            )
+            return ValidationResult(success=False, message=str(err))
+
+        def _fail(err_msg: str, resolution: str) -> ValidationResult:
+            self.logger.error(
+                message=f"{self.log_prefix}: {err_msg}",
+                resolution=resolution,
+            )
+            return ValidationResult(success=False, message=err_msg)
+
+        selected_profile = action.parameters.get("network_profile_name")
+        if selected_profile not in list(network_profiles.keys()) + ["create"]:
+            return _fail(
+                "Invalid Network Profile provided. Select a Network Profile "
+                "from the dropdown.",
+                "Select a Network Profile from the dropdown, or select "
+                "'Create new profile'.",
+            )
+        new_profile_name = action.parameters.get("new_profile_name", "")
+        if not isinstance(new_profile_name, str):
+            return _fail(
+                "Invalid value provided for 'Create New Profile'.",
+                "Provide a text value for 'Create New Profile'.",
+            )
+        new_profile_name = new_profile_name.strip()
+        max_name_length = (
+            MAX_NETWORK_PROFILE_NAME_LENGTH
+            - NETWORK_PROFILE_ROLL_OVER_SUFFIX_LENGTH
+        )
+        skip_excess_ips = action.parameters.get("skip_excess_ips", "No")
+        if validation_result := self._validate_parameters(
+            parameter_type="action",
+            field_name="Skip Excess IPs",
+            field_value=skip_excess_ips,
+            field_type=str,
+            allowed_values=SKIP_EXCESS_IPS_OPTIONS,
+        ):
+            return validation_result
+        if (
+            selected_profile != "create"
+            and skip_excess_ips == "No"
+            and len(selected_profile) > max_name_length
+        ):
+            return _fail(
+                f"The name of Network Profile '{selected_profile}' is too "
+                "long to name its roll-over profiles.",
+                "Select 'Yes' in 'Skip Excess IPs', or select a Network "
+                f"Profile with a name of at most {max_name_length} "
+                "characters.",
+            )
+        if selected_profile == "create":
+            if not new_profile_name:
+                return _fail(
+                    "'Create New Profile' should not be empty when 'Create "
+                    "new profile' is selected in 'Network Profile'.",
+                    "Provide the name of the Network Profile to create.",
+                )
+            if len(new_profile_name) > max_name_length:
+                return _fail(
+                    "'Create New Profile' should have at most "
+                    f"{max_name_length} characters.",
+                    "Provide a shorter name for the Network Profile. "
+                    f"{NETWORK_PROFILE_ROLL_OVER_SUFFIX_LENGTH} characters "
+                    "are kept for the number of roll-over profiles.",
+                )
+            if any(
+                char in new_profile_name
+                for char in NETWORK_PROFILE_NAME_FORBIDDEN_CHARS
+            ):
+                return _fail(
+                    "'Create New Profile' cannot contain '\"' or ';'.",
+                    "Remove '\"' and ';' from the Network Profile name.",
+                )
+
+        description = action.parameters.get("new_profile_description", "")
+        if validation_result := self._validate_parameters(
+            parameter_type="action",
+            field_name="Profile Description",
+            field_value=description,
+            field_type=str,
+            is_required=False,
+        ):
+            return validation_result
+        if len((description or "").strip()) > MAX_NETWORK_PROFILE_DESC_LENGTH:
+            return _fail(
+                "'Profile Description' should have at most "
+                f"{MAX_NETWORK_PROFILE_DESC_LENGTH} characters.",
+                "Provide a shorter Profile Description.",
+            )
+
+        if validation_result := self._validate_parameters(
+            parameter_type="action",
+            field_name="Apply Pending Changes",
+            field_value=action.parameters.get("apply_pending_changes"),
+            field_type=str,
+            allowed_values=ENABLE_POLLING_OPTIONS,
+        ):
+            return validation_result
+
+        default_value = action.parameters.get("default_value", "")
+        if not isinstance(default_value, str):
+            return _fail(
+                "Invalid value provided for 'Default Value'.",
+                "Provide a text value that starts with '#' or ';'.",
+            )
+        default_value = default_value.strip()
+        if default_value and (
+            not default_value.startswith(NETWORK_PROFILE_COMMENT_PREFIXES)
+            or len(default_value) < 2
+            or len(default_value) > MAX_NETWORK_PROFILE_VALUE_LENGTH
+        ):
+            return _fail(
+                "'Default Value' should start with '#' or ';', have text "
+                "after it, and have at most "
+                f"{MAX_NETWORK_PROFILE_VALUE_LENGTH} characters.",
+                "Use a comment such as "
+                f"'{NETWORK_PROFILE_EMPTY_PLACEHOLDER}'. Do not use an IP "
+                "address, because an empty profile may still be used by a "
+                "policy.",
+            )
+        return None
 
     def _validate_parameters(
         self,
@@ -3200,6 +4269,11 @@ class NetskopePlugin(PluginBase):
                 value="dns_profile",
                 patch_supported=True,
             ),
+            ActionWithoutParams(
+                label="Add to Network Profile",
+                value="network_profile",
+                patch_supported=True,
+            ),
         ]
 
     def run_action_cleanup(self):
@@ -3316,12 +4390,14 @@ class NetskopePlugin(PluginBase):
             "private_app",
             "destination_profile",
             "dns_profile",
+            "network_profile",
         ]:
             error_msg = (
                 "Unsupported sharing target provided. "
                 "Supported actions are 'Add to URL List', "
                 "'Add to File Hash List', 'Add to Private App', "
-                "'Add to Destination Profile' and 'DNS Profile'."
+                "'Add to Destination Profile', 'Add to DNS Profile' and "
+                "'Add to Network Profile'."
             )
             self.logger.error(
                 message=f"{self.log_prefix}: {error_msg}",
@@ -3748,6 +4824,13 @@ class NetskopePlugin(PluginBase):
                 allowed_values=ENABLE_POLLING_OPTIONS,
             ):
                 return validation_result
+
+            # Validate Sanitize Protocol
+            if validation_result := self._validate_sanitize_protocol(
+                action.parameters.get("sanitize_protocols") or [],
+                action.parameters.get("sanitize_custom_protocol") or "",
+            ):
+                return validation_result
         elif action.value == "dns_profile":
             try:
                 dns_profiles = self._get_dns_profiles()
@@ -4083,8 +5166,219 @@ class NetskopePlugin(PluginBase):
                     ),
                 )
                 return ValidationResult(success=False, message=err_msg)
+        elif action.value == "network_profile":
+            if validation_result := self._validate_network_profile_action(
+                action
+            ):
+                return validation_result
+
+        if validation_result := self._validate_action_limits(action):
+            return validation_result
 
         return ValidationResult(success=True, message="Validation successful.")
+
+    def _validate_limit_value(
+        self, field_name: str, value, max_value: int = None
+    ) -> Union[ValidationResult, None]:
+        """Validate one limit action parameter.
+
+        Empty means "use the default", so it is valid.
+
+        Args:
+            field_name (str): Field label.
+            value: Field value.
+            max_value (int, optional): Highest allowed value.
+
+        Returns:
+            Union[ValidationResult, None]: A failed result, or None when
+                the value is valid.
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        number = None
+        if isinstance(value, bool):
+            number = None
+        elif isinstance(value, int):
+            number = value
+        elif isinstance(value, float) and value.is_integer():
+            number = int(value)
+        elif isinstance(value, str) and value.strip().isdigit():
+            number = int(value.strip())
+        if number is None or number < 1 or (
+            max_value is not None and number > max_value
+        ):
+            if max_value is None:
+                err_msg = (
+                    f"'{field_name}' should be a whole number greater "
+                    "than 0."
+                )
+                resolution = (
+                    f"Provide a whole number greater than 0 for "
+                    f"'{field_name}', or leave it empty to use the default."
+                )
+            else:
+                err_msg = (
+                    f"'{field_name}' should be a whole number between 1 "
+                    f"and {max_value}."
+                )
+                resolution = (
+                    f"Provide a whole number between 1 and {max_value} for "
+                    f"'{field_name}', or leave it empty to use the default."
+                )
+            self.logger.error(
+                message=f"{self.log_prefix}: {VALIDATION_ERROR_MSG}{err_msg}",
+                resolution=resolution,
+            )
+            return ValidationResult(success=False, message=err_msg)
+        return None
+
+    def _validate_action_limits(
+        self, action: Action
+    ) -> Union[ValidationResult, None]:
+        """Validate the limit action parameters of an action.
+
+        Args:
+            action (Action): Action to validate.
+
+        Returns:
+            Union[ValidationResult, None]: A failed result, or None when
+                every limit is valid.
+        """
+        # (label, key, default, highest allowed value)
+        limit_fields = {
+            "url": [
+                (
+                    "URL List Value Limit",
+                    "max_url_list_count",
+                    DEFAULT_URL_LIST_COUNT_LIMIT,
+                    None,
+                ),
+            ],
+            "file": [
+                (
+                    "File Hash List Value Limit",
+                    "max_file_hash_count",
+                    DEFAULT_FILE_HASH_COUNT_LIMIT,
+                    None,
+                ),
+            ],
+            "private_app": [
+                (
+                    "Host Limit per Private App",
+                    "max_private_app_hosts",
+                    DEFAULT_PRIVATE_APP_HOST_LIMIT,
+                    None,
+                ),
+            ],
+            "destination_profile": [
+                (
+                    "Exact Match Value Limit per Profile",
+                    "exact_match_profile_limit",
+                    DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT,
+                    None,
+                ),
+                (
+                    "Max Destination Profile Values per Tenant",
+                    "exact_match_total_limit",
+                    DESTINATION_PROFILE_EXACT_TOTAL_LIMIT,
+                    None,
+                ),
+                (
+                    "RegEx Value Limit per Tenant",
+                    "regex_total_limit",
+                    DESTINATION_PROFILE_REGEX_TOTAL_LIMIT,
+                    None,
+                ),
+            ],
+            "dns_profile": [
+                (
+                    "Profile Size",
+                    "max_dns_profile_size",
+                    DEFAULT_DNS_PROFILE_SIZE_MB,
+                    MAX_DNS_PROFILE_SIZE_MB,
+                ),
+            ],
+            "network_profile": [
+                (
+                    "Value Limit per Profile",
+                    "network_profile_value_limit",
+                    NETWORK_PROFILE_PER_PROFILE_LIMIT,
+                    None,
+                ),
+                (
+                    "Value Limit per Tenant",
+                    "network_profile_total_limit",
+                    NETWORK_PROFILE_TENANT_TOTAL_LIMIT,
+                    None,
+                ),
+            ],
+        }
+        fields = limit_fields.get(action.value, [])
+        for label, key, _, max_value in fields:
+            if validation_result := self._validate_limit_value(
+                label, action.parameters.get(key), max_value
+            ):
+                return validation_result
+
+        # A per-profile limit cannot be more than the per-tenant limit.
+        pairs = {
+            "destination_profile": (0, 1),
+            "network_profile": (0, 1),
+        }
+        if action.value in pairs:
+            per_index, total_index = pairs[action.value]
+            per_label, per_key, per_default, _ = fields[per_index]
+            total_label, total_key, total_default, _ = fields[total_index]
+            per_value = self.netskope_helper.resolve_limit(
+                action.parameters.get(per_key), per_default
+            )
+            total_value = self.netskope_helper.resolve_limit(
+                action.parameters.get(total_key), total_default
+            )
+            if per_value > total_value:
+                err_msg = (
+                    f"'{per_label}' ({per_value}) cannot be more than "
+                    f"'{total_label}' ({total_value})."
+                )
+                self.logger.error(
+                    message=f"{self.log_prefix}: {VALIDATION_ERROR_MSG}"
+                    f"{err_msg}",
+                    resolution=(
+                        f"Make '{per_label}' less than or equal to "
+                        f"'{total_label}'."
+                    ),
+                )
+                return ValidationResult(success=False, message=err_msg)
+        return None
+
+    @staticmethod
+    def _limit_field(
+        label: str, key: str, default: int, description: str
+    ) -> Dict:
+        """Build a number field for a limit action parameter.
+
+        Args:
+            label (str): Field label.
+            key (str): Field key.
+            default (int): Default limit.
+            description (str): What the limit is. The default value and
+                how to use the field are added to it.
+
+        Returns:
+            Dict: Field definition.
+        """
+        return {
+            "label": label,
+            "key": key,
+            "type": "number",
+            "default": default,
+            "mandatory": False,
+            "description": (
+                f"{description} The default is {default}. Change it only "
+                "if your Netskope Tenant has a different limit. Leave it "
+                f"empty to use {default}."
+            ),
+        }
 
     def get_action_fields(self, action: Action):
         """Get action-specific fields for the given action.
@@ -4169,6 +5463,15 @@ class NetskopePlugin(PluginBase):
                         "Maximum size of the list is 7MB."
                     ),
                 },
+                self._limit_field(
+                    label="URL List Value Limit",
+                    key="max_url_list_count",
+                    default=DEFAULT_URL_LIST_COUNT_LIMIT,
+                    description=(
+                        "Maximum number of indicators to share to the URL "
+                        "list."
+                    ),
+                ),
                 {
                     "label": "Default URL",
                     "key": "default_url",
@@ -4205,6 +5508,15 @@ class NetskopePlugin(PluginBase):
                         "Maximum size of the list is 8MB."
                     ),
                 },
+                self._limit_field(
+                    label="File Hash List Value Limit",
+                    key="max_file_hash_count",
+                    default=DEFAULT_FILE_HASH_COUNT_LIMIT,
+                    description=(
+                        "Maximum number of file hashes to share to the File "
+                        "Hash List."
+                    ),
+                ),
                 {
                     "label": "Default File Hash",
                     "key": "default_file_hash",
@@ -4321,6 +5633,15 @@ class NetskopePlugin(PluginBase):
                         "private app is empty."
                     ),
                 },
+                self._limit_field(
+                    label="Host Limit per Private App",
+                    key="max_private_app_hosts",
+                    default=DEFAULT_PRIVATE_APP_HOST_LIMIT,
+                    description=(
+                        "Maximum number of hosts to share to the private "
+                        "app. Hosts over this limit are not shared."
+                    ),
+                ),
             ]
             return field
         if action.value == "destination_profile":
@@ -4390,6 +5711,52 @@ class NetskopePlugin(PluginBase):
                     ),
                 },
                 {
+                    "label": "Sanitize Protocol (Select Protocol to strip)",
+                    "key": "sanitize_protocols",
+                    "type": "multichoice",
+                    "choices": [
+                        {"key": label, "value": value}
+                        for value, label in SANITIZE_PROTOCOL_OPTIONS.items()
+                    ],
+                    "default": [],
+                    "mandatory": False,
+                    "description": (
+                        "Select the protocol(s) to remove from the start of "
+                        "URL values before sharing them to the Destination "
+                        "Profile. For example, 'https://example.com/path' "
+                        "is shared as 'example.com/path'. The trailing '/' "
+                        "is removed as well, so 'https://bad.com/' is shared "
+                        "as 'bad.com'. Only URL indicators are changed. This "
+                        "applies to "
+                        "all Match Types. Select 'Any' to remove any "
+                        "protocol at the start of the value, together with "
+                        "its '://'. A '://' later in the value is not "
+                        "changed. "
+                        "'Any' cannot be combined with other options, "
+                        "including 'Custom Protocol', as it already removes "
+                        "any protocol. "
+                        "Select 'Custom Protocol' to remove the "
+                        "protocol(s) given in 'Sanitize URL with Custom "
+                        "Protocol'. Leave it empty to share the values "
+                        "without any change."
+                    ),
+                },
+                {
+                    "label": "Sanitize URL with Custom Protocol",
+                    "key": "sanitize_custom_protocol",
+                    "type": "text",
+                    "default": "",
+                    "mandatory": False,
+                    "description": (
+                        "Comma-separated protocol name(s) to remove, for "
+                        "example 'hxxp, hxxps'. Provide only the protocol "
+                        "name, without '://'. This is used only when "
+                        "'Custom Protocol' is selected in 'Sanitize "
+                        "Protocol (Select Protocol to strip)'; otherwise it "
+                        "is ignored."
+                    ),
+                },
+                {
                     "label": "Apply Pending Changes",
                     "key": "apply_pending_changes",
                     "type": "choice",
@@ -4404,6 +5771,38 @@ class NetskopePlugin(PluginBase):
                         "Destination Profile before sharing new indicators."
                     ),
                 },
+                self._limit_field(
+                    label="Exact Match Value Limit per Profile",
+                    key="exact_match_profile_limit",
+                    default=DESTINATION_PROFILE_EXACT_PER_PROFILE_LIMIT,
+                    description=(
+                        "Maximum number of values one Exact (Case Sensitive "
+                        "or Case Insensitive) Destination Profile can hold "
+                        "on your Netskope Tenant. Not used for RegEx "
+                        "profiles."
+                    ),
+                ),
+                self._limit_field(
+                    label="Max Destination Profile Values per Tenant",
+                    key="exact_match_total_limit",
+                    default=DESTINATION_PROFILE_EXACT_TOTAL_LIMIT,
+                    description=(
+                        "Maximum number of values all Destination Profiles "
+                        "together can hold on your Netskope Tenant. Counts "
+                        "the values of Exact (Case Sensitive or Case "
+                        "Insensitive) and RegEx profiles."
+                    ),
+                ),
+                self._limit_field(
+                    label="RegEx Value Limit per Tenant",
+                    key="regex_total_limit",
+                    default=DESTINATION_PROFILE_REGEX_TOTAL_LIMIT,
+                    description=(
+                        "Maximum number of values all RegEx Destination "
+                        "Profiles together can hold on your Netskope "
+                        "Tenant. Not used for Exact profiles."
+                    ),
+                ),
             ]
             return fields
         if action.value == "dns_profile":
@@ -4553,8 +5952,148 @@ class NetskopePlugin(PluginBase):
                         "'No' to allow all traffic except the listed domains."
                     ),
                 },
+                {
+                    "label": "Profile Size",
+                    "key": "max_dns_profile_size",
+                    "type": "number",
+                    "default": DEFAULT_DNS_PROFILE_SIZE_MB,
+                    "mandatory": False,
+                    "description": (
+                        "Maximum size (in MB) of the DNS Profile request "
+                        "that holds the domains. The Allow List and the "
+                        "Block List each have their own limit of this size; "
+                        "they do not share it. Domains that do not fit are "
+                        f"not shared. The value must be between 1 and "
+                        f"{MAX_DNS_PROFILE_SIZE_MB}. Leave it empty to use "
+                        f"{DEFAULT_DNS_PROFILE_SIZE_MB}."
+                    ),
+                },
             ]
             return fields
+        if action.value == "network_profile":
+            network_profiles = self._get_network_profiles()
+            max_name_length = (
+                MAX_NETWORK_PROFILE_NAME_LENGTH
+                - NETWORK_PROFILE_ROLL_OVER_SUFFIX_LENGTH
+            )
+            return [
+                {
+                    "label": "Network Profile",
+                    "key": "network_profile_name",
+                    "type": "choice",
+                    "choices": [
+                        {"key": name, "value": name}
+                        for name in sorted(network_profiles.keys())
+                    ]
+                    + [{"key": "Create new profile", "value": "create"}],
+                    "default": "",
+                    "mandatory": True,
+                    "description": (
+                        "Select a Network Profile, or select 'Create new "
+                        "profile' to create one."
+                    ),
+                },
+                {
+                    "label": "Create New Profile",
+                    "key": "new_profile_name",
+                    "type": "text",
+                    "default": "",
+                    "mandatory": False,
+                    "description": (
+                        "Name of the Network Profile to create. Used only "
+                        "when 'Create new profile' is selected in 'Network "
+                        "Profile'. It can have at most "
+                        f"{max_name_length} "
+                        "characters, to leave room for the number of "
+                        "roll-over profiles, and cannot contain '\"' or ';'."
+                    ),
+                },
+                {
+                    "label": "Profile Description",
+                    "key": "new_profile_description",
+                    "type": "text",
+                    "default": "Created from Netskope CE.",
+                    "mandatory": False,
+                    "description": (
+                        "Description of the new Network Profile. Used only "
+                        "when the profile is created. It can have at most "
+                        f"{MAX_NETWORK_PROFILE_DESC_LENGTH} characters."
+                    ),
+                },
+                {
+                    "label": "Apply Pending Changes",
+                    "key": "apply_pending_changes",
+                    "type": "choice",
+                    "choices": [
+                        {"key": "Yes", "value": "Yes"},
+                        {"key": "No", "value": "No"},
+                    ],
+                    "default": "No",
+                    "mandatory": True,
+                    "description": (
+                        "Select 'Yes' to apply the pending changes of the "
+                        "Network Profile and try again when the profile has "
+                        "changes that are not applied yet."
+                    ),
+                },
+                self._limit_field(
+                    label="Value Limit per Profile",
+                    key="network_profile_value_limit",
+                    default=NETWORK_PROFILE_PER_PROFILE_LIMIT,
+                    description=(
+                        "Maximum number of values one Network Profile can "
+                        "hold on your Netskope Tenant. When the profile is "
+                        "full, the next values go into roll-over profiles "
+                        "named '<name> 2', '<name> 3' and so on, unless "
+                        "'Skip Excess IPs' is 'Yes'."
+                    ),
+                ),
+                {
+                    "label": "Skip Excess IPs",
+                    "key": "skip_excess_ips",
+                    "type": "choice",
+                    "choices": [
+                        {"key": "Yes", "value": "Yes"},
+                        {"key": "No", "value": "No"},
+                    ],
+                    "default": "No",
+                    "mandatory": True,
+                    "description": (
+                        "Select 'No' to create roll-over profiles ('<name> "
+                        "2', '<name> 3' and so on) for the IP values that "
+                        "do not fit the full profiles. Select 'Yes' to not "
+                        "share those values instead. Room in roll-over "
+                        "profiles that already exist is always used. A "
+                        "policy should use all the profiles of the group."
+                    ),
+                },
+                self._limit_field(
+                    label="Value Limit per Tenant",
+                    key="network_profile_total_limit",
+                    default=NETWORK_PROFILE_TENANT_TOTAL_LIMIT,
+                    description=(
+                        "Maximum number of values all Network Profiles "
+                        "together can hold on your Netskope Tenant."
+                    ),
+                ),
+                {
+                    "label": "Default Value",
+                    "key": "default_value",
+                    "type": "text",
+                    "default": NETWORK_PROFILE_EMPTY_PLACEHOLDER,
+                    "mandatory": False,
+                    "description": (
+                        "Value written to the Network Profile when a "
+                        "retraction would leave it empty. It must start with "
+                        "'#' or ';', which makes it a comment that matches "
+                        "no traffic. Do not use an IP address, because the "
+                        "profile may still be used by a policy. It can have "
+                        f"at most {MAX_NETWORK_PROFILE_VALUE_LENGTH} "
+                        "characters. Leave it empty to use "
+                        f"'{NETWORK_PROFILE_EMPTY_PLACEHOLDER}'."
+                    ),
+                },
+            ]
 
     def _process_retrohunt_hash_responses(
         self,
@@ -4724,7 +6263,7 @@ class NetskopePlugin(PluginBase):
         updated_iocs = []
         try:
             for i in range(0, len(hash_indicators), MAX_QUERY_INDICATORS):
-                batch = hash_indicators[i : i + MAX_QUERY_INDICATORS]
+                batch = hash_indicators[i:i + MAX_QUERY_INDICATORS]
                 batch_count = i // MAX_QUERY_INDICATORS + 1
                 data = {"hash": [indicator.value for indicator in batch]}
                 logger_msg = (
@@ -4861,6 +6400,9 @@ class NetskopePlugin(PluginBase):
 
         if RETRACTION not in self.log_prefix:
             self.log_prefix = self.log_prefix + f" [{RETRACTION}]"
+        # The helper keeps its own copy of the prefix, so its logs (and the
+        # API request logs) also need the retraction label.
+        self.netskope_helper.log_prefix = self.log_prefix
 
         self.logger.info(
             f"{self.log_prefix}: Starting retraction of indicator(s) "
@@ -4875,9 +6417,12 @@ class NetskopePlugin(PluginBase):
             )
             return
 
+        # (URL list name, type). Each list is rebuilt once, even when
+        # several actions use it.
         url_list_actions = set()
         destination_profile_actions = set()
         dns_profile_actions = set()
+        network_profile_actions = set()
 
         for action in list_action_dict:
             action_value = action.value
@@ -4911,8 +6456,18 @@ class NetskopePlugin(PluginBase):
                         "skipping retraction."
                     )
                     continue
+                # The protocol is stripped the same way as while sharing,
+                # so the value that was shared is the one that is removed.
                 destination_profile_actions.add(
-                    (profile_name, apply_pending_changes)
+                    (
+                        profile_name,
+                        apply_pending_changes,
+                        tuple(action_params.get("sanitize_protocols") or []),
+                        (
+                            action_params.get("sanitize_custom_protocol")
+                            or ""
+                        ).strip(),
+                    )
                 )
             elif action_value == "dns_profile":
                 selected_profile = action_params.get("dns_profile_name", "")
@@ -4940,6 +6495,30 @@ class NetskopePlugin(PluginBase):
                 # removes matching indicators from both allow_list and
                 # block_list regardless of how the action was set up.
                 dns_profile_actions.add(profile_name)
+            elif action_value == "network_profile":
+                profile_name = action_params.get("network_profile_name", "")
+                if profile_name == "create":
+                    profile_name = (
+                        action_params.get("new_profile_name") or ""
+                    ).strip()
+                if not profile_name:
+                    self.logger.info(
+                        f"{self.log_prefix}: Network profile name is "
+                        "empty, skipping retraction."
+                    )
+                    continue
+                network_profile_actions.add(
+                    (
+                        profile_name,
+                        action_params.get("apply_pending_changes", "No"),
+                        (action_params.get("default_value") or "").strip()
+                        or NETWORK_PROFILE_EMPTY_PLACEHOLDER,
+                        self.netskope_helper.resolve_limit(
+                            action_params.get("network_profile_value_limit"),
+                            NETWORK_PROFILE_PER_PROFILE_LIMIT,
+                        ),
+                    )
+                )
 
         try:
             if url_list_actions:
@@ -5035,6 +6614,37 @@ class NetskopePlugin(PluginBase):
                 message=error_msg,
             )
 
+        try:
+            if network_profile_actions:
+                self.logger.info(
+                    f"{self.log_prefix}: Retracting indicator(s) from "
+                    f"{len({a[0] for a in network_profile_actions})} "
+                    "network profile group(s)."
+                )
+                self._network_profile_retract_indicators(
+                    network_profile_actions=list(network_profile_actions),
+                    retracted_indicators_lists=retracted_indicators_lists,
+                )
+        except Exception:
+            error_msg = (
+                "Error occurred while retracting indicator(s) from the "
+                "network profile(s)."
+            )
+            self.logger.error(
+                message=f"{self.log_prefix}: {error_msg}",
+                details=re.sub(
+                    r"token=([0-9a-zA-Z]*)",
+                    "token=********&",
+                    traceback.format_exc(),
+                ),
+                resolution=(
+                    "Check the details of this error and that the Netskope "
+                    "Tenant is reachable. The indicators are retracted "
+                    "again in the next retraction cycle."
+                ),
+            )
+            yield ValidationResult(success=False, message=error_msg)
+
         yield ValidationResult(
             success=True,
             message=("Completed execution for retraction."),
@@ -5048,8 +6658,14 @@ class NetskopePlugin(PluginBase):
         """
         Retract indicators from URL lists.
 
+        The list is written again without the retracted values. The
+        action's 'List Size' and 'URL List Value Limit' are not used here:
+        they limit one share, while the list can hold values from many
+        shares and other sources. Using them would drop values that are
+        still active. The URL List maximum is used instead.
+
         Args:
-            url_list_names: List of URL list names and types to process
+            url_list_names: List of (URL list name, type) to process
             retracted_indicators_lists: List of retracted indicators to remove
         """
         if RETRACTION not in self.log_prefix:
@@ -5094,10 +6710,13 @@ class NetskopePlugin(PluginBase):
                         indicators=remaining_iocs,
                         list_name=url_list_name,
                         list_type=url_list_type,
-                        max_size=(7 * BYTES_TO_MB),
+                        max_size=(
+                            MAX_URL_LIST_RETRACTION_SIZE_MB * BYTES_TO_MB
+                        ),
                         default_url="cedefaultpush.io",
                         enable_tagging="no",
                         is_retraction=True,
+                        max_count=DEFAULT_URL_LIST_COUNT_LIMIT,
                     )
 
                     if not push_result.success:
@@ -5136,14 +6755,16 @@ class NetskopePlugin(PluginBase):
 
     def _destination_profile_retract_indicators(
         self,
-        destination_profile_names: List[str],
+        destination_profile_names: List[Tuple],
         retracted_indicators_lists: List[List[Indicator]],
     ) -> None:
         """
         Retract indicators from destination profiles.
 
         Args:
-            destination_profile_names: List of destination profile names
+            destination_profile_names: List of tuples of (profile name,
+                apply pending changes, sanitize protocols, sanitize custom
+                protocol), one for each destination profile action
             retracted_indicators_lists: List of retracted indicators to remove
         """
         tenant_name = self.tenant.parameters.get("tenantName").strip()
@@ -5155,7 +6776,17 @@ class NetskopePlugin(PluginBase):
         # Get destination profiles for retraction
         profile_lists = self._get_destination_profiles(is_retraction=True)
 
-        for profile_name, apply_pending_changes in destination_profile_names:
+        for (
+            profile_name,
+            apply_pending_changes,
+            sanitize_protocols,
+            sanitize_custom_protocol,
+        ) in destination_profile_names:
+            sanitize_pattern = (
+                self.netskope_helper.build_sanitize_protocol_pattern(
+                    sanitize_protocols, sanitize_custom_protocol
+                )
+            )
             if profile_name not in profile_lists:
                 self.logger.info(
                     f"{self.log_prefix}: Destination Profile '{profile_name}' "
@@ -5178,20 +6809,33 @@ class NetskopePlugin(PluginBase):
                         getattr(IndicatorType, "IPV4_CIDR", None),
                         getattr(IndicatorType, "IPV6_CIDR", None),
                     )
-                    retracted_iocs = [
-                        (
-                            f"CIDR:{ioc.value}"
-                            if ioc.type in _cidr_types
+                    retracted_iocs = []
+                    for ioc in retraction_batch:
+                        ioc_value = self.netskope_helper.sanitize_value(
+                            ioc.value,
+                            sanitize_pattern,
+                            ioc.type == IndicatorType.URL,
+                        )
+                        if not ioc_value.strip():
+                            continue
+                        if (
+                            ioc.type in _cidr_types
                             and profile_match_type
                             in ("sensitive", "insensitive")
-                            else f"RANGE:{ioc.value}"
-                            if profile_match_type
+                        ):
+                            ioc_value = f"CIDR:{ioc_value}"
+                        elif (
+                            profile_match_type
                             in ("sensitive", "insensitive")
-                            and re.match(REGEX_FOR_IPV4_RANGE, ioc.value)
-                            else ioc.value
-                        )
-                        for ioc in retraction_batch
-                    ]
+                            and re.match(REGEX_FOR_IPV4_RANGE, ioc_value)
+                        ):
+                            ioc_value = f"RANGE:{ioc_value}"
+                        retracted_iocs.append(ioc_value)
+                    # Values that are the same after stripping the protocol
+                    # are removed once.
+                    retracted_iocs = list(dict.fromkeys(retracted_iocs))
+                    if not retracted_iocs:
+                        continue
 
                     self.logger.info(
                         f"{self.log_prefix}: Retracting indicator(s) "
@@ -5245,6 +6889,485 @@ class NetskopePlugin(PluginBase):
                     )
                 finally:
                     retraction_batch_count += 1
+
+    def _network_profile_retract_indicators(
+        self,
+        network_profile_actions: List[Tuple[str, str, str, int]],
+        retracted_indicators_lists: List[List[Indicator]],
+    ) -> None:
+        """Retract indicators from network profile groups.
+
+        A group is the named profile and its roll-over profiles '<name> 2',
+        '<name> 3' and so on. The retracted values are removed from every
+        profile of the group that holds them, with one request per profile
+        that writes the values it keeps. A roll-over profile left
+        empty is deleted. If the tenant refuses the delete (for example a
+        policy uses it), it holds only the Default Value instead. The named
+        profile is never deleted: it holds only the Default Value.
+
+        After the removal, each group that lost values is compacted: its
+        values are moved into as few profiles as the limit allows and the
+        extra roll-over profiles are removed. A share never removes values,
+        so retraction is the only time a group can be compacted.
+
+        Args:
+            network_profile_actions: List of (profile name, apply pending
+                changes, default value, value limit per profile), one for
+                each action.
+            retracted_indicators_lists: Lists of retracted indicators.
+        """
+        helper = self.netskope_helper
+        common = {
+            "headers": {
+                "Netskope-API-Token": resolve_secret(
+                    self.tenant.parameters.get("v2token")
+                )
+            },
+            "tenant_name": self.tenant.parameters.get("tenantName").strip(),
+            "verify": self.ssl_validation,
+            "proxies": self.proxy,
+        }
+        # Several actions can use the same group. Use the first action's
+        # settings, and the smallest limit, for the group.
+        groups = {}
+        for (
+            profile_name,
+            apply_pending_changes,
+            default_value,
+            per_profile_limit,
+        ) in sorted(network_profile_actions):
+            if profile_name in groups:
+                groups[profile_name]["limit"] = min(
+                    groups[profile_name]["limit"], per_profile_limit
+                )
+                continue
+            groups[profile_name] = {
+                "apply_pending_changes": apply_pending_changes,
+                "default_value": default_value,
+                "limit": per_profile_limit,
+            }
+        # The members of each group, found once. They are updated as
+        # values are removed, so every batch sees the current profiles.
+        group_state = {}
+        for profile_name, settings in groups.items():
+            # Only the group's profiles are fetched with their values.
+            profiles = self._get_network_profiles(
+                is_values_required=True,
+                is_retraction=True,
+                name_contains=profile_name,
+            )
+            members = [
+                member
+                for member in helper.ordered_network_profile_group(
+                    profiles, profile_name, settings["default_value"]
+                )
+                if member["status"] != NETWORK_PROFILE_STATUS_PENDING_DELETE
+            ]
+            if not members:
+                self.logger.info(
+                    f"{self.log_prefix}: Network Profile '{profile_name}' "
+                    "not found on the Netskope Tenant, or it is waiting to "
+                    "be deleted. Hence, skip retracting indicator(s) for "
+                    "this profile."
+                )
+                continue
+            group_state[profile_name] = {"members": members, "changed": False}
+        if not group_state:
+            return
+
+        # Read the retracted indicators one batch at a time, and remove each
+        # batch from every group before reading the next one.
+        for batch_count, retraction_batch in enumerate(
+            retracted_indicators_lists, start=1
+        ):
+            retraction_batch = list(retraction_batch or [])
+            if not retraction_batch:
+                continue
+            # Value on the tenant -> number of retracted indicators that
+            # give it.
+            value_counts = {}
+            skipped_count = 0
+            for ioc in retraction_batch:
+                value = helper.format_network_profile_value(ioc.value)
+                if value:
+                    value_counts[value] = value_counts.get(value, 0) + 1
+                else:
+                    skipped_count += 1
+            remove_set = set(value_counts)
+            total = len(retraction_batch)
+            for profile_name, group in group_state.items():
+                settings = groups[profile_name]
+                self._retract_batch_from_network_profile_group(
+                    profile_name=profile_name,
+                    group=group,
+                    settings=settings,
+                    batch_count=batch_count,
+                    total=total,
+                    value_counts=value_counts,
+                    remove_set=remove_set,
+                    skipped_count=skipped_count,
+                    common=common,
+                )
+
+        for profile_name, group in group_state.items():
+            if group["changed"]:
+                settings = groups[profile_name]
+                self._compact_network_profile_group(
+                    profile_name=profile_name,
+                    per_profile_limit=settings["limit"],
+                    default_value=settings["default_value"],
+                    apply_pending_changes=settings["apply_pending_changes"],
+                    common=common,
+                )
+
+    def _retract_batch_from_network_profile_group(
+        self,
+        profile_name: str,
+        group: Dict,
+        settings: Dict,
+        batch_count: int,
+        total: int,
+        value_counts: Dict[str, int],
+        remove_set: Set[str],
+        skipped_count: int,
+        common: Dict,
+    ) -> None:
+        """Remove one retraction batch from one network profile group.
+
+        Each profile of the group that holds a retracted value is written
+        once with the values it keeps. A profile that would be empty is
+        disposed of (see _dispose_network_profile). The group's members are
+        updated in place, and group['changed'] is set when a value was
+        removed.
+
+        Args:
+            profile_name (str): Name of the selected profile.
+            group (Dict): {'members': [...], 'changed': bool}.
+            settings (Dict): The group's apply_pending_changes and
+                default_value.
+            batch_count (int): Number of the batch, for the logs.
+            total (int): Number of indicators in the batch.
+            value_counts (Dict[str, int]): Value -> number of indicators of
+                the batch that give it.
+            remove_set (set): Values to remove.
+            skipped_count (int): Indicators of the batch that are not an IP
+                address, CIDR or IP range.
+            common (Dict): Headers, tenant name, verify and proxies.
+        """
+        helper = self.netskope_helper
+        members = group["members"]
+        apply_pending_changes = settings["apply_pending_changes"]
+        default_value = settings["default_value"]
+        try:
+            removed_values = set()
+            failed_values = set()
+            for member in list(members):
+                present = [
+                    v for v in member["real_values"] if v in remove_set
+                ]
+                if not present:
+                    continue
+                left = [
+                    v for v in member["real_values"] if v not in remove_set
+                ]
+                if not left:
+                    # The profile would be empty.
+                    if self._dispose_network_profile(
+                        member=member,
+                        is_base=member["number"] == 1,
+                        default_value=default_value,
+                        apply_pending_changes=apply_pending_changes,
+                        common=common,
+                    ):
+                        removed_values.update(present)
+                        group["changed"] = True
+                        if member.get("deleted"):
+                            members.remove(member)
+                    else:
+                        failed_values.update(present)
+                    continue
+                # One request writes the values the profile keeps.
+                outcome = helper.replace_network_profile_values(
+                    profile_id=member["id"],
+                    profile_name=member["name"],
+                    values=left,
+                    apply_pending_changes=apply_pending_changes,
+                    **common,
+                )
+                if outcome != "ok":
+                    failed_values.update(present)
+                    continue
+                group["changed"] = True
+                removed_values.update(present)
+                member["values"] = list(left)
+                member["real_values"] = list(left)
+            # A value on two profiles of the group counts once.
+            failed_values -= removed_values
+            removed_count = sum(value_counts[v] for v in removed_values)
+            failed_count = sum(value_counts[v] for v in failed_values)
+            absent_count = total - skipped_count - removed_count - (
+                failed_count
+            )
+            msg = (
+                f"Retraction batch {batch_count}: removed "
+                f"{removed_count} out of {total} indicator(s) from "
+                f"the Network Profile '{profile_name}' and its "
+                f"roll-over profiles."
+            )
+            if absent_count:
+                msg += (
+                    f" {absent_count} indicator(s) were not on the "
+                    "profiles."
+                )
+            if skipped_count:
+                msg += (
+                    f" Skipped {skipped_count} indicator(s) that are "
+                    "not an IP address, IP range or CIDR such as "
+                    "10.0.0.0/8."
+                )
+            self.logger.info(f"{self.log_prefix}: {msg}")
+            if failed_count:
+                self.logger.error(
+                    message=(
+                        f"{self.log_prefix}: Unable to remove "
+                        f"{failed_count} indicator(s) of retraction "
+                        f"batch {batch_count} from the Network "
+                        f"Profile '{profile_name}' and its roll-over "
+                        "profiles."
+                    ),
+                    resolution=(
+                        "Check the errors above. CE still marks these "
+                        "indicators as retracted, so remove their "
+                        "values from the profiles on the Netskope "
+                        "Tenant if they should no longer be blocked."
+                    ),
+                )
+            # CE marks the whole batch as retracted, including indicators
+            # whose value could not be removed (logged above).
+            self.logger.info(
+                f"{self.log_prefix}: {total} indicator(s) will be "
+                f"marked as retracted from total {total} indicator(s) "
+                f"for the Network Profile '{profile_name}'."
+            )
+        except Exception as err:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Unexpected error occurred "
+                    f"while retracting batch {batch_count} from "
+                    f"Network Profile '{profile_name}'. Error: {err}"
+                ),
+                details=str(traceback.format_exc()),
+                resolution=(
+                    "Check the details of this error. Remove the "
+                    "values of this batch from the profiles on the "
+                    "Netskope Tenant if they should no longer be "
+                    "blocked."
+                ),
+            )
+
+    def _dispose_network_profile(
+        self,
+        member: Dict,
+        is_base: bool,
+        default_value: str,
+        apply_pending_changes: str,
+        common: Dict,
+    ) -> bool:
+        """Remove a network profile that should hold no values.
+
+        A roll-over profile is deleted. When the tenant refuses the delete
+        (for example a policy uses the profile), it is set to hold only the
+        Default Value. The profile the action names is never deleted, so
+        the next share can still find it: it holds only the Default Value.
+
+        Args:
+            member (Dict): The profile, from ordered_network_profile_group.
+                'deleted' is set to True when it is deleted.
+            is_base (bool): True for the profile the action names.
+            default_value (str): Default Value of the action.
+            apply_pending_changes (str): 'Yes' or 'No'.
+            common (Dict): headers, tenant_name, verify and proxies.
+
+        Returns:
+            bool: True when the profile was deleted or now holds only the
+                Default Value.
+        """
+        helper = self.netskope_helper
+        name = member["name"]
+        if not is_base:
+            outcome = helper.delete_network_profile(
+                profile_id=member["id"],
+                profile_name=name,
+                status=member.get("status", ""),
+                apply_pending_changes=apply_pending_changes,
+                **common,
+            )
+            if outcome in ("deleted", "pending"):
+                member["deleted"] = True
+                self.logger.info(
+                    f"{self.log_prefix}: Deleted the roll-over Network "
+                    f"Profile '{name}' because it holds no values."
+                    + (
+                        " The Netskope Tenant will apply the delete later."
+                        if outcome == "pending"
+                        else ""
+                    )
+                )
+                return True
+            if outcome == "in_use":
+                self.logger.info(
+                    f"{self.log_prefix}: Could not delete the roll-over "
+                    f"Network Profile '{name}' because the Netskope Tenant "
+                    "refused it (for example a policy uses it). It will "
+                    f"hold only '{default_value}'."
+                )
+        outcome = helper.replace_network_profile_values(
+            profile_id=member["id"],
+            profile_name=name,
+            values=[default_value],
+            apply_pending_changes=apply_pending_changes,
+            **common,
+        )
+        if outcome != "ok":
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Could not empty the Network Profile "
+                    f"'{name}'. Its values are still on it."
+                ),
+                resolution=(
+                    "Check the errors above, then remove the values from "
+                    "the profile on the Netskope Tenant."
+                ),
+            )
+            return False
+        member["values"] = [default_value]
+        member["real_values"] = []
+        self.logger.info(
+            f"{self.log_prefix}: The Network Profile '{name}' is now empty, "
+            f"so it holds only '{default_value}'."
+        )
+        return True
+
+    def _compact_network_profile_group(
+        self,
+        profile_name: str,
+        per_profile_limit: int,
+        default_value: str,
+        apply_pending_changes: str,
+        common: Dict,
+    ) -> None:
+        """Move a group's values into as few profiles as possible.
+
+        A retraction removes values in place, which can leave the group
+        with profiles that are only partly full (for example '<name>' with
+        20000 values, '<name> 2' with 4000 and '<name> 3' with 1200). The
+        values are written again into the lowest-numbered profiles, each
+        up to 'Value Limit per Profile' or what fits one request body,
+        whichever comes first, and the roll-over profiles no longer needed
+        are removed.
+
+        Runs only when it would remove a profile. Every value is written
+        to its new profile before any profile is removed. If a write fails,
+        nothing is removed, so no value is lost (the group just keeps one
+        more profile than it needs). Any error is logged and the
+        retraction goes on.
+
+        Args:
+            profile_name (str): Name of the group (the named profile).
+            per_profile_limit (int): Values one profile can hold.
+            default_value (str): Default Value of the action.
+            apply_pending_changes (str): 'Yes' or 'No'.
+            common (Dict): headers, tenant_name, verify and proxies.
+        """
+        helper = self.netskope_helper
+        try:
+            # Fetch again: the retraction just changed the group.
+            profiles = self._get_network_profiles(
+                is_values_required=True,
+                is_retraction=True,
+                name_contains=profile_name,
+            )
+            members = [
+                member
+                for member in helper.ordered_network_profile_group(
+                    profiles, profile_name, default_value
+                )
+                if member["status"] != NETWORK_PROFILE_STATUS_PENDING_DELETE
+            ]
+            if len(members) <= 1:
+                return
+            all_values = list(
+                dict.fromkeys(
+                    value
+                    for member in members
+                    for value in member["real_values"]
+                )
+            )
+            if not all_values:
+                return
+            # Each profile holds up to the limit, or what fits one request
+            # body, whichever comes first.
+            chunks = helper.pack_network_profile_values(
+                all_values, per_profile_limit
+            )
+            needed = len(chunks)
+            if len(members) <= needed:
+                return
+            self.logger.info(
+                f"{self.log_prefix}: Compacting the Network Profile "
+                f"'{profile_name}' and its roll-over profiles from "
+                f"{len(members)} to {needed} profile(s)."
+            )
+            for member, chunk in zip(members, chunks):
+                if chunk == member["values"]:
+                    continue
+                if helper.replace_network_profile_values(
+                    profile_id=member["id"],
+                    profile_name=member["name"],
+                    values=chunk,
+                    apply_pending_changes=apply_pending_changes,
+                    **common,
+                ) != "ok":
+                    self.logger.error(
+                        message=(
+                            f"{self.log_prefix}: Could not compact the "
+                            f"Network Profile '{profile_name}' and its "
+                            "roll-over profiles, so no profile was removed. "
+                            "All values are still on the Netskope Tenant."
+                        ),
+                        resolution=(
+                            "Check the errors above. The next retraction "
+                            "will try again."
+                        ),
+                    )
+                    return
+            for member in members[len(chunks):]:
+                self._dispose_network_profile(
+                    member=member,
+                    is_base=member["number"] == 1,
+                    default_value=default_value,
+                    apply_pending_changes=apply_pending_changes,
+                    common=common,
+                )
+            self.logger.info(
+                f"{self.log_prefix}: Compacted the Network Profile "
+                f"'{profile_name}' and its roll-over profiles into "
+                f"{len(chunks)} profile(s)."
+            )
+        except Exception as err:
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Error occurred while compacting the "
+                    f"Network Profile '{profile_name}' and its roll-over "
+                    f"profiles. The retraction is done; only the compaction "
+                    f"was skipped. Error: {err}"
+                ),
+                details=str(traceback.format_exc()),
+                resolution=(
+                    "No action is needed. Compaction runs again after the "
+                    "next retraction that changes this profile group."
+                ),
+            )
 
     def _dns_profile_retract_indicators(
         self,
@@ -5375,7 +7498,10 @@ class NetskopePlugin(PluginBase):
                     )
 
                     did_not_exist = len(retracted_domains) - success
-                    final_log = f"Successfully retracted {success} domain(s) from {list_key_label}"
+                    final_log = (
+                        f"Successfully retracted {success} domain(s) from "
+                        f"{list_key_label}"
+                    )
                     if did_not_exist:
                         final_log += (
                             f", skipped retraction of {did_not_exist} domain"
@@ -5508,8 +7634,8 @@ class NetskopePlugin(PluginBase):
                 "filter": f'name eq "{profile_name}"',
                 "offset": 0,
                 "limit": 150,
-                # Do not add a space after the comma in the fields query parameter
-                # else API gives error
+                # Do not add a space after the comma in the fields query
+                # parameter, else the API gives an error.
                 "fields": "id,name,description,domain_config,status",
             }
             response_json = self.netskope_helper.api_helper(

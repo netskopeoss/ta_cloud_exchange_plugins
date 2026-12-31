@@ -1,0 +1,128 @@
+{
+    "name": "Hexnode UEM",
+    "id": "hexnode_uem_ztre",
+    "version": "1.0.0",
+    "module": "CRE",
+    "minimum_version": "6.1.0",
+    "description": "This plugin fetches Users from Manage > Users page and Devices from Manage > Endpoints > All Endpoints page from the Hexnode UEM platform. It supports the Device Group Management (add or remove devices), User Group Management (add or remove users), Device Policy Management (associate or remove a policy for a device), User Policy Management (associate or remove a policy for a user) and Scan Device actions. Revert is supported for every action except Scan Device.",
+    "configuration": [
+        {
+            "label": "Base URL",
+            "key": "base_url",
+            "type": "text",
+            "default": "",
+            "placeholder": "https://<portal>.uem.hexnode.com",
+            "mandatory": true,
+            "description": "Base URL of the Hexnode UEM portal, for example https://<portal>.uem.hexnode.com. Provide the host only, without /api/v1 or any other path."
+        },
+        {
+            "label": "API Key",
+            "key": "api_key",
+            "type": "password",
+            "default": "",
+            "mandatory": true,
+            "description": "Hexnode API key used to authenticate every API request. Generate or copy it from the Hexnode portal under Admin > API."
+        },
+        {
+            "label": "Fetch Additional Details",
+            "key": "fetch_additional_details",
+            "type": "multichoice",
+            "default": [],
+            "mandatory": false,
+            "choices": [
+                {
+                    "key": "Device Details",
+                    "value": "device_details"
+                },
+                {
+                    "key": "User Details",
+                    "value": "user_details"
+                }
+            ],
+            "description": "Select the entities for which additional details are fetched from Hexnode. Hexnode returns these details through a separate API call for every device or user, so selecting an option increases the number of API calls and the pull time, and the Hexnode API rate limit applies. Selecting an option also adds the matching detail fields to the entity. Leave empty to fetch only the list-level fields."
+        },
+        {
+            "label": "API Sleep Time",
+            "key": "throttle_api_call_time",
+            "type": "text",
+            "default": "",
+            "placeholder": "0.5",
+            "mandatory": false,
+            "description": "Seconds to wait after each device or user detail call made for 'Fetch Additional Details'. Use it to stay under the Hexnode API rate limit. Enter a number from 0 to 10; decimals such as 0.5 are allowed. Leave empty or enter 0 for no wait. A higher value makes each pull take longer."
+        },
+        {
+            "label": "Configure Action Batch Sizes",
+            "key": "configure_action_batch_sizes",
+            "type": "choice",
+            "default": "No",
+            "mandatory": false,
+            "choices": [
+                {
+                    "key": "Yes",
+                    "value": "Yes"
+                },
+                {
+                    "key": "No",
+                    "value": "No"
+                }
+            ],
+            "description": "Select Yes to override the default number of IDs sent in one API request for each action. Select No to use the built-in default of 100 for every action."
+        },
+        {
+            "label": "Device Group Action Batch Size",
+            "key": "device_group_batch_size",
+            "type": "number",
+            "default": 100,
+            "mandatory": false,
+            "condition": {
+                "key": "configure_action_batch_sizes",
+                "values": [
+                    "Yes"
+                ]
+            },
+            "description": "Number of device IDs sent in one request by Device Group Management. Valid range: 1 to 1000."
+        },
+        {
+            "label": "User Group Action Batch Size",
+            "key": "user_group_batch_size",
+            "type": "number",
+            "default": 100,
+            "mandatory": false,
+            "condition": {
+                "key": "configure_action_batch_sizes",
+                "values": [
+                    "Yes"
+                ]
+            },
+            "description": "Number of user IDs sent in one request by User Group Management. Valid range: 1 to 1000."
+        },
+        {
+            "label": "Policy Action Batch Size",
+            "key": "policy_batch_size",
+            "type": "number",
+            "default": 100,
+            "mandatory": false,
+            "condition": {
+                "key": "configure_action_batch_sizes",
+                "values": [
+                    "Yes"
+                ]
+            },
+            "description": "Number of device or user IDs sent in one request by Device Policy Management and User Policy Management. Valid range: 1 to 1000."
+        },
+        {
+            "label": "Scan Device Action Batch Size",
+            "key": "scan_device_batch_size",
+            "type": "number",
+            "default": 100,
+            "mandatory": false,
+            "condition": {
+                "key": "configure_action_batch_sizes",
+                "values": [
+                    "Yes"
+                ]
+            },
+            "description": "Number of device IDs sent in one request by Scan Device. Valid range: 1 to 1000."
+        }
+    ]
+}

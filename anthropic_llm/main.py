@@ -44,8 +44,9 @@ from netskope.common.utils.llm_provider_plugin_base import (
 )
 from netskope.common.utils.provider_plugin_base import ValidationResult
 
-from .utils import api_client
-from .utils.anthropic_constants import (
+from .utils import helper
+from .utils.constants import (
+    ADAPTIVE_THINKING,
     DEFAULT_EFFORT,
     DEFAULT_MAX_RETRIES,
     EFFORT_FIELD_DESCRIPTION,
@@ -54,11 +55,13 @@ from .utils.anthropic_constants import (
     EFFORT_LABELS,
     FETCH_MODEL_DEFAULT_RESOLUTION,
     FETCH_MODEL_ERROR_RESOLUTIONS,
-    FULL_EFFORT,
     KNOWN_WEB_SEARCH_VERSIONS,
     MAX_TOKENS_ENV_VAR,
+    MODEL_LIFECYCLE_ACTIVE,
+    MODEL_LIFECYCLE_RETIRED,
     MODULE_NAME,
     ModelSpec,
+    NEW_MODEL_PROFILE,
     PLUGIN_NAME,
     PLUGIN_VERSION,
     RETRYABLE_STATUSES,
@@ -84,6 +87,25 @@ except Exception as exp:
     raise ValueError(
         "langchain_anthropic and anthropic dependencies are required for Anthropic provider."
     ) from exp
+
+
+# Lower-cased fragments of Anthropic 400 messages that mean "the request exceeded the model's
+# context window". Used by classify_error() instead of matching the bare word "context".
+_CONTEXT_OVERFLOW_PHRASES = (
+    "too long",
+    "context limit",
+    "context window",
+    "context length",
+)
+
+# Lower-cased fragments of Anthropic 400 messages that mean the account cannot make calls until
+# an admin acts: no credit left ("Your credit balance is too low ...") or the workspace's API
+# usage limit is reached ("You have reached your specified workspace API usage limits ...").
+_ACCOUNT_LIMIT_PHRASES = (
+    "credit balance",
+    "usage limit",
+    "spend limit",
+)
 
 
 def _effort_label(level: str) -> str:
@@ -130,14 +152,28 @@ def _default_effort_for(levels: Sequence[str]) -> Optional[str]:
     return levels[-1]
 
 
-def _resolution_for_fetch_error(exp: Exception) -> str:
-    """Pick the resolution matching the HTTP status api_client's ValueError carries.
+def _model_spec(model: Optional[str]) -> Optional[ModelSpec]:
+    """Return the spec of a supported model, or None for any other model."""
+    return SUPPORTED_MODELS.get(model)
 
-    ``status_code`` is set by api_client._api_error for every status-based failure
+
+def _supported_model_names(exclude: Optional[str] = None) -> str:
+    """Display names of the models offered in the Model dropdown, except ``exclude``."""
+    names = [spec.display_name for name, spec in SUPPORTED_MODELS.items() if name != exclude]
+    return ", ".join(names[:-1]) + " or " + names[-1] if len(names) > 1 else names[0]
+
+
+def _resolution_for_fetch_error(exp: Exception) -> str:
+    """Pick the resolution matching the HTTP status helper's ValueError carries.
+
+    ``status_code`` is set by helper._api_error for every status-based failure
     (400/401/403/404/429/5xx/unexpected); it is absent when the request never got an
     HTTP response at all (network/proxy connectivity failure), which also falls back
     to FETCH_MODEL_DEFAULT_RESOLUTION.
     """
+    resolution = getattr(exp, "resolution", None)
+    if resolution:
+        return resolution
     status_code = getattr(exp, "status_code", None)
     return FETCH_MODEL_ERROR_RESOLUTIONS.get(status_code, FETCH_MODEL_DEFAULT_RESOLUTION)
 
@@ -254,6 +290,20 @@ class AnthropicLLMProviderPlugin(PluginBase):
         headers.update({"User-Agent": user_agent})
         return headers
 
+    def _get_proxy_url(self) -> Optional[str]:
+        """Return the CE proxy URL for the Anthropic (HTTPS) API, or None.
+
+        ``self.proxy`` is the requests-style dict CE builds from its system-wide proxy
+        setting (``{"http": url_or_empty, "https": url_or_empty}``). The runtime httpx
+        clients need a single proxy URL, so prefer the ``https`` entry (the Anthropic API
+        is HTTPS) and fall back to ``http``. Returns None when the proxy is disabled for
+        this plugin or no proxy is configured, so the clients connect directly.
+        """
+        if not self.use_proxy:
+            return None
+        proxy = self.proxy or {}
+        return proxy.get("https") or proxy.get("http") or None
+
     def _get_model(self, configuration: dict, key: str = "model") -> str:
         model = configuration.get(key)
         if not model:
@@ -292,7 +342,7 @@ class AnthropicLLMProviderPlugin(PluginBase):
         (the effort field then simply does not render).
         """
         model = self.configuration.get("model")
-        spec = SUPPORTED_MODELS.get(model)
+        spec = _model_spec(model)
         levels = list(spec.effort_levels) if spec else []
         if not levels:
             return []
@@ -318,7 +368,8 @@ class AnthropicLLMProviderPlugin(PluginBase):
             model = self._get_model(configuration)
             if model not in SUPPORTED_MODELS:
                 err_msg = (
-                    f"Unsupported model '{model}'. Choose one of: {', '.join(SUPPORTED_MODELS)}."
+                    f"Unsupported model '{model}'. This model is not supported by "
+                    f"this plugin version. Select one of: {', '.join(SUPPORTED_MODELS)}."
                 )
                 self.logger.error(
                     message=(
@@ -326,8 +377,9 @@ class AnthropicLLMProviderPlugin(PluginBase):
                         f"LLM provider parameters. {err_msg}"
                     ),
                     resolution=(
-                        "Ensure that a supported Anthropic model is selected "
-                        "in the LLM provider parameters."
+                        "Select a supported Anthropic model "
+                        f"({_supported_model_names()}) from the Model dropdown in "
+                        "the LLM provider parameters."
                     ),
                 )
                 raise ValueError(err_msg)
@@ -365,7 +417,7 @@ class AnthropicLLMProviderPlugin(PluginBase):
                 f"{self.log_prefix}: Fetching model details from the Anthropic API for validation."
             )
             try:
-                api_client.fetch_model(
+                model_details = helper.fetch_model(
                     api_key,
                     model,
                     proxy=self.proxy,
@@ -375,7 +427,7 @@ class AnthropicLLMProviderPlugin(PluginBase):
                     timeout=TIMEOUT,
                 )
             except ValueError as exp:
-                # api_client attaches .status_code (see _api_error) for every status-based
+                # helper attaches .status_code (see _api_error) for every status-based
                 # failure; absent only when no HTTP response was ever received (network/proxy
                 # failure). Folded into a new message so the status code is visible both in
                 # this log entry AND in the ValidationResult surfaced to the CE UI (the outer
@@ -397,6 +449,7 @@ class AnthropicLLMProviderPlugin(PluginBase):
             self.logger.info(
                 f"{self.log_prefix}: Successfully fetched the model details from the Anthropic API."
             )
+            self._check_model_lifecycle(model, model_details)
             self.logger.info(
                 f"{self.log_prefix}: Successfully validated the LLM provider."
             )
@@ -428,6 +481,44 @@ class AnthropicLLMProviderPlugin(PluginBase):
                 checkpoint=None,
             )
 
+    def _check_model_lifecycle(self, model: str, details: Optional[dict]) -> None:
+        """Reject a retired model; debug-log one that is scheduled for removal.
+
+        GET /v1/models/{model_id} returns ``lifecycle`` ("active", "deprecated",
+        "retired"), ``deprecated_at`` and ``retires_at``. A deprecated model still
+        works until ``retires_at``, so it is only debug-logged, not rejected.
+        """
+        details = details if isinstance(details, dict) else {}
+        lifecycle = details.get("lifecycle")
+        retires_at = details.get("retires_at")
+        other_models = _supported_model_names(exclude=model)
+        if lifecycle == MODEL_LIFECYCLE_RETIRED:
+            err_msg = (
+                f"The selected Anthropic model '{model}' has been retired. Select one "
+                f"of the supported models: {other_models}."
+            )
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Error occurred while validating "
+                    f"LLM provider parameters. {err_msg}"
+                ),
+                resolution=(
+                    f"Select one of the supported Anthropic models ({other_models}) "
+                    "from the Model dropdown in the LLM provider parameters."
+                ),
+            )
+            raise ValueError(err_msg)
+        deprecated = lifecycle not in (None, MODEL_LIFECYCLE_ACTIVE) or bool(
+            details.get("deprecated_at") or retires_at
+        )
+        if deprecated:
+            self.logger.debug(
+                f"{self.log_prefix}: Anthropic reports the model '{model}' as "
+                f"'{lifecycle or 'deprecated'}' (retires at: "
+                f"{retires_at or 'not announced'}). Select one of the other supported "
+                f"models before it is retired: {other_models}."
+            )
+
     def get_runnable(self, runtime_config: Optional[dict] = None):
         """Return LangChain runnable for Anthropic provider."""
         runtime_config = runtime_config or {}
@@ -444,11 +535,28 @@ class AnthropicLLMProviderPlugin(PluginBase):
         # max_tokens would otherwise fail deep inside the SDK with an opaque error).
         # Consistent with how _get_model/_get_api_key/_get_effort_levels guard config values.
         # max_tokens resolves per-model with the precedence env > runtime_config > per-model
-        # default, clamped to the model's ceiling (see _resolve_max_tokens). An unknown model
-        # (not in SUPPORTED_MODELS) falls back to a default ModelSpec so the plugin still runs.
-        spec = SUPPORTED_MODELS.get(model) or ModelSpec(
-            model, FULL_EFFORT, None
-        )
+        # default, clamped to the model's ceiling (see _resolve_max_tokens). A model
+        # that is not in SUPPORTED_MODELS is rejected instead of running on a fallback
+        # spec. CE disables the configuration when the plugin is updated, and validate()
+        # rejects a removed model when the configuration is saved or enabled again.
+        spec = _model_spec(model)
+        if spec is None:
+            err_msg = (
+                f"Unsupported model '{model}'. This model is not supported by "
+                f"this plugin version. Select one of: {', '.join(SUPPORTED_MODELS)}."
+            )
+            self.logger.error(
+                message=(
+                    f"{self.log_prefix}: Error occurred while initializing "
+                    f"the Anthropic LLM runnable. {err_msg}"
+                ),
+                resolution=(
+                    "Edit the LLM provider configuration and select a supported "
+                    f"Anthropic model ({_supported_model_names()}) from the Model "
+                    "dropdown, then save."
+                ),
+            )
+            raise ValueError(err_msg)
         max_tokens = _resolve_max_tokens(
             spec,
             runtime_config.get("max_tokens"),
@@ -477,13 +585,39 @@ class AnthropicLLMProviderPlugin(PluginBase):
                 "skipping the effort config."
             )
 
+        # The effort is configured against the saved model, but `model` above can come from a
+        # per-call runtime_config override. Sending an effort the model in use does not
+        # support is a 400, so fall back to that model's default effort instead.
+        if effort and effort not in spec.effort_levels:
+            fallback_effort = _default_effort_for(spec.effort_levels)
+            self.logger.info(
+                f"{self.log_prefix}: Effort '{effort}' is not supported by model "
+                f"'{model}'; using '{fallback_effort}' instead. Supported values: "
+                f"{', '.join(spec.effort_levels)}."
+            )
+            effort = fallback_effort
+
         if effort:
             extra["output_config"] = {"effort": effort}
+
+        if not spec.forced_tool_choice:
+            # These models answer a forced tool_choice ("any" or a named tool) with
+            # HTTP 400, and Core forces one in the Copilot turn, the structured repair
+            # and the CRE Auto-Mapper. With `thinking` set, the bundled
+            # langchain_anthropic drops a forced tool_choice (tool calls become
+            # "auto") instead of sending it. Adaptive is what these models run anyway
+            # when `thinking` is omitted. A runtime_config `thinking` still wins.
+            extra.setdefault("thinking", dict(ADAPTIVE_THINKING))
+            # No bundled LangChain profile yet: without one, create_agent() treats a
+            # bare response schema as "no native structured output" and forces a
+            # tool call.
+            extra.setdefault("profile", dict(NEW_MODEL_PROFILE))
 
         self.logger.debug(
             f"{self.log_prefix}: Building LLM runnable for model={model}, "
             f"max_tokens={max_tokens}, timeout={timeout}, max_retries={max_retries}, "
-            f"output_config={extra.get('output_config')}."
+            f"output_config={extra.get('output_config')}, "
+            f"thinking={extra.get('thinking')}."
         )
         try:
             chat = ChatAnthropic(
@@ -526,29 +660,58 @@ class AnthropicLLMProviderPlugin(PluginBase):
             async def _on_async_response(response) -> None:
                 _log_retryable(response)
 
+            # Route runtime calls through CE's system-wide proxy, the same way validate()
+            # does (helper.fetch_model). Without `proxy=` these clients only honour
+            # HTTP(S)_PROXY environment variables, so a proxy configured in CE settings
+            # would let validation pass while every real LLM call failed to connect.
+            http_client_kwargs = {"verify": self.ssl_validation}
+            proxy_url = self._get_proxy_url()
+            if proxy_url:
+                http_client_kwargs["proxy"] = proxy_url
+                self.logger.debug(
+                    f"{self.log_prefix}: Routing Anthropic API calls through the "
+                    "configured CE proxy."
+                )
             sync_http = _anthropic_sdk.DefaultHttpxClient(
-                verify=self.ssl_validation,
                 event_hooks={"response": [_on_sync_response]},
+                **http_client_kwargs,
             )
             async_http = _anthropic_sdk.DefaultAsyncHttpxClient(
-                verify=self.ssl_validation,
                 event_hooks={"response": [_on_async_response]},
+                **http_client_kwargs,
             )
             default_headers = self._add_user_agent()
-            chat.__dict__["_client"] = _anthropic_sdk.Client(
+            sdk_client = _anthropic_sdk.Client(
                 api_key=api_key,
                 http_client=sync_http,
                 max_retries=max_retries,
                 timeout=timeout,
                 default_headers=default_headers,
             )
-            chat.__dict__["_async_client"] = _anthropic_sdk.AsyncClient(
+            sdk_async_client = _anthropic_sdk.AsyncClient(
                 api_key=api_key,
                 http_client=async_http,
                 max_retries=max_retries,
                 timeout=timeout,
                 default_headers=default_headers,
             )
+            # Inject our clients (custom SSL verify, proxy and retry-logging hooks have no
+            # public ChatAnthropic option). This relies on ChatAnthropic._client /
+            # ._async_client being cached_property attributes (langchain_anthropic 1.5.4,
+            # bundled in lib/), so verify the override actually took effect: if a library
+            # upgrade changes that, fail loudly instead of silently ignoring SSL/proxy
+            # settings by falling back to ChatAnthropic's own default clients.
+            chat.__dict__["_client"] = sdk_client
+            chat.__dict__["_async_client"] = sdk_async_client
+            if (
+                chat._client is not sdk_client
+                or chat._async_client is not sdk_async_client
+            ):
+                raise RuntimeError(
+                    "The bundled langchain_anthropic version no longer accepts the injected "
+                    "Anthropic clients, so the SSL/proxy configuration cannot be applied. "
+                    "The plugin was built against langchain_anthropic 1.5.4."
+                )
         except Exception as exp:
             self.logger.error(
                 message=(
@@ -565,8 +728,8 @@ class AnthropicLLMProviderPlugin(PluginBase):
         return chat
 
     def get_model_pricing(self, model: Optional[str]) -> Optional[Tuple[float, float]]:
-        """Return (input_price, output_price) $/1M tokens for `model` from SUPPORTED_MODELS."""
-        spec = SUPPORTED_MODELS.get(model)
+        """Return (input_price, output_price) $/1M tokens for a known model."""
+        spec = _model_spec(model)
         if not spec or spec.input_price is None or spec.output_price is None:
             return None
         return (spec.input_price, spec.output_price)
@@ -581,7 +744,7 @@ class AnthropicLLMProviderPlugin(PluginBase):
         params (max_uses, etc.) are only included for versions we have tested
         (see KNOWN_WEB_SEARCH_VERSIONS).
         """
-        spec = SUPPORTED_MODELS.get(self.configuration.get("model"))
+        spec = _model_spec(self.configuration.get("model"))
         version = spec.web_search_version if spec else None
         if not version:
             return None
@@ -651,7 +814,23 @@ class AnthropicLLMProviderPlugin(PluginBase):
                 )
                 if schema_compilation is not None:
                     return schema_compilation
-            if "context" in msg_lower or "too long" in msg_lower:
+            # Anthropic's "Covered Models" (Fable, Mythos, Claude Opus 5.6) need 30-day data
+            # retention; an organization on zero data retention gets a 400. That is an
+            # account setting, not a request problem: report it as account-level and
+            # non-retryable instead of "context too long".
+            if "data retention" in msg_lower:
+                return LLMErrorType.AUTH_ERROR
+            # No credit left, or the workspace's usage limit is reached: the call fails until
+            # an admin adds credit or raises the limit. Core has no quota type, so report it as
+            # account-level and non-retryable (as the OpenAI and Gemini plugins do) instead of
+            # "context too long or invalid request".
+            if any(phrase in msg_lower for phrase in _ACCOUNT_LIMIT_PHRASES):
+                return LLMErrorType.AUTH_ERROR
+            # Match the context-overflow wording ("prompt is too long", "input length and
+            # `max_tokens` exceed context limit", "...context window...") — NOT the bare word
+            # "context", which also appears in unrelated 400s such as ones naming the
+            # `context_management` parameter.
+            if any(phrase in msg_lower for phrase in _CONTEXT_OVERFLOW_PHRASES):
                 return LLMErrorType.CONTEXT_LIMIT_EXCEEDED
             if "deprecated" in msg_lower:
                 return LLMErrorType.DEPRECATED_MODEL

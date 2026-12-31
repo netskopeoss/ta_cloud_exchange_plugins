@@ -1,1 +1,1 @@
-"""CTO Manage Engine Service Desk Plugin."""
+"""CTO ManageEngine ServiceDesk Plugin."""

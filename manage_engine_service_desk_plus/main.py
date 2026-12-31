@@ -29,7 +29,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-CTO Manage Engine Service Desk Plus plugin.
+CTO ManageEngine ServiceDesk Plus plugin.
 """
 
 import traceback
@@ -84,7 +84,7 @@ from .utils.helper import (
 
 
 class ServiceDeskPlugin(PluginBase):
-    """Service Desk CTO plugin implementation."""
+    """ServiceDesk CTO plugin implementation."""
 
     def __init__(
         self,
@@ -92,7 +92,7 @@ class ServiceDeskPlugin(PluginBase):
         *args,
         **kwargs,
     ):
-        """Service Desk Plus plugin initializer.
+        """ServiceDesk Plus plugin initializer.
 
         Args:
             name (str): Plugin configuration name.
@@ -133,11 +133,11 @@ class ServiceDeskPlugin(PluginBase):
         return (PLATFORM_NAME, PLUGIN_VERSION)
 
     def _update_task_details(self, task: Task, task_data: dict):
-        """Update task fields with data fetched from Service Desk Plus.
+        """Update task fields with data fetched from ServiceDesk Plus.
 
         Args:
             task (Task): CE task.
-            task_data (dict): Task fetched from Service Desk Plus.
+            task_data (dict): Task fetched from ServiceDesk Plus.
         """
         if task.updatedValues:
             task.updatedValues.oldAssignee = task.dataItem.rawData.get(
@@ -162,11 +162,11 @@ class ServiceDeskPlugin(PluginBase):
     def _assign_task_to_owner(
         self, mappings: Dict, create_task_json: Dict, task_json_field: str
     ):
-        """Add owner details in task json if owner exists in Service Desk Plus.
+        """Add owner details in task json if owner exists in ServiceDesk Plus.
 
         Args:
             mappings (Dict): Mappings containing owner.
-            create_task_json (Dict): JSON to be created in Service Desk Plus.
+            create_task_json (Dict): JSON to be created in ServiceDesk Plus.
             task_json_field (str): Field in JSON to be created.
         """
         owner_email = mappings.get("owner", "")
@@ -244,7 +244,7 @@ class ServiceDeskPlugin(PluginBase):
         return {"task": create_task_json}
 
     def create_task(self, alert, mappings: Dict, queue: Queue) -> Task:
-        """Create a task on Service Desk Plus platform.
+        """Create a task on ServiceDesk Plus platform.
 
         Args:
             alert (Alert/Event): Alert/Event object.
@@ -377,7 +377,7 @@ class ServiceDeskPlugin(PluginBase):
         queue: Queue,
         upsert_task=False,
     ) -> Task:
-        """Add a comment in existing Service Desk Task.
+        """Add a comment in existing ServiceDesk Task.
 
         Args:
             task (Task): Existing task/ticket created in Tickets page.
@@ -1623,7 +1623,7 @@ class ServiceDeskPlugin(PluginBase):
             api_url_field_name = "API Domain URL"
             portal_url_field_name = "URL Name"
         elif deployment_type == ON_PREMISE:
-            api_url_field_name = "Service Desk Plus On Premise Instance URL"
+            api_url_field_name = "ServiceDesk Plus On Premise Instance URL"
             portal_url_field_name = "Alias URL"
 
         # Validate Common Auth Params
@@ -1896,7 +1896,7 @@ class ServiceDeskPlugin(PluginBase):
         }
 
     def get_queues(self) -> List[Queue]:
-        """Get list of Service Desk Plus projects as queues.
+        """Get list of ServiceDesk Plus projects as queues.
 
         Returns:
             List[Queue]: List of queues.
@@ -1981,7 +1981,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "https://sdpondemand.manageengine.com",
                             "mandatory": True,
                             "description": (
-                                "Manage Engine Service Desk Plus Cloud"
+                                "ManageEngine ServiceDesk Plus Cloud"
                                 " API Domain URL."
                             ),
                         },
@@ -1992,7 +1992,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Client ID for your Service Desk Plus"
+                                "Client ID for your ServiceDesk Plus"
                                 " Cloud account, can be generated from the"
                                 " ZOHO Developer Console. "
                                 " In the Developer console navigate to"
@@ -2007,7 +2007,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Client Secret for your Service Desk Plus"
+                                "Client Secret for your ServiceDesk Plus"
                                 " Cloud account, can be generated from the"
                                 " ZOHO Developer Console. "
                                 " In the Developer console navigate to"
@@ -2022,7 +2022,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Auth Code for your Service Desk Plus"
+                                "Auth Code for your ServiceDesk Plus"
                                 " Cloud account. Can be generated from the"
                                 " ZOHO Developer Console. "
                                 " In the Developer console navigate to"
@@ -2037,7 +2037,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Service Desk Plus Portal URL Name. Navigate"
+                                "ServiceDesk Plus Portal URL Name. Navigate"
                                 " to 'ESM Directory > Service Instances' then"
                                 " copy the URL Name of the portal."
                             ),
@@ -2049,14 +2049,14 @@ class ServiceDeskPlugin(PluginBase):
                     [
                         {
                             "label": (
-                                "Service Desk Plus On Premise Instance URL"
+                                "ServiceDesk Plus On Premise Instance URL"
                             ),
                             "key": "sdp_api_url",
                             "type": "text",
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Manage Engine Service Desk Plus On Premise"
+                                "ManageEngine ServiceDesk Plus On Premise"
                                 " instance URL."
                             ),
                         },
@@ -2067,8 +2067,8 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Auth Token for your Manage Engine Service"
-                                " Desk Plus On Premise account, can be"
+                                "Auth Token for your ServiceDesk Plus On"
+                                " Premise account, can be"
                                 " generated from 'Profile > Generate"
                                 " Authtoken'."
                             ),
@@ -2080,7 +2080,7 @@ class ServiceDeskPlugin(PluginBase):
                             "default": "",
                             "mandatory": True,
                             "description": (
-                                "Service Desk Plus Portal Alias URL. Navigate"
+                                "ServiceDesk Plus Portal Alias URL. Navigate"
                                 " to 'ESM Directory > Service Desk Instances'"
                                 " then copy the Alias URL of the portal. Only"
                                 " provide the Alias URL name and not the"
@@ -2094,16 +2094,16 @@ class ServiceDeskPlugin(PluginBase):
                             "mandatory": False,
                             "description": (
                                 "Provide the content of the .crt file. Provide"
-                                " the self-signed certificate for the Service"
-                                " Desk Plus On Premise instance."
+                                " the self-signed certificate for the"
+                                " ServiceDesk Plus On Premise instance."
                             ),
                         },
                     ]
                 )
             else:
                 self.logger.error(
-                    f"{self.log_prefix}: Unknown Service Desk Plus deployment"
-                    f" type: {deployment_type}."
+                    f"{self.log_prefix}: Unknown ServiceDesk Plus"
+                    f" deployment type: {deployment_type}."
                 )
                 return []
             return fields
@@ -2122,7 +2122,7 @@ class ServiceDeskPlugin(PluginBase):
             CustomFieldsSectionWithMappings(
                 section="status",
                 event_field="status",
-                destination_label="Manage Engine Service Desk Plus",
+                destination_label="ManageEngine ServiceDesk Plus",
                 field_mappings=[
                     CustomFieldMapping(
                         name="New",

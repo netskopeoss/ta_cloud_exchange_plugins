@@ -1,15 +1,15 @@
 {
-    "name": "Manage Engine Service Desk Plus",
-    "description": "This plugin is used to create tasks for selected Service Desk Plus projects on the Service Desk Plus Platform. It also supports updating tasks and syncing their status. This plugin supports both Cloud and On Premise deployment types.",
+    "name": "ManageEngine ServiceDesk Plus",
+    "description": "This plugin is used to create tasks for selected ServiceDesk Plus projects on the ServiceDesk Plus Platform. It also supports updating tasks and syncing their status. This plugin supports both Cloud and On Premise deployment types.",
     "id": "manage_engine_service_desk_plus",
     "pulling_supported": false,
     "receiving_supported": true,
-    "version": "1.1.0",
+    "version": "1.1.1",
     "module": "CTO",
-    "minimum_version": "6.0.0",
+    "minimum_version": "6.1.0",
     "configuration": [
         {
-            "label": "Service Desk Plus Deployment Type",
+            "label": "ServiceDesk Plus Deployment Type",
             "name": "sdp_deployment_type",
             "type": "step",
             "fields": [

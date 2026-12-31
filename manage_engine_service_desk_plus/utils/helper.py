@@ -29,7 +29,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-CTO Manage Engine Service Desk Plugin helper module.
+CTO ManageEngine ServiceDesk Plugin helper module.
 """
 
 import functools
@@ -58,7 +58,7 @@ from .constants import (
 
 
 class ServiceDeskPluginException(Exception):
-    """Service Desk plugin custom exception class."""
+    """ServiceDesk plugin custom exception class."""
 
     pass
 
@@ -113,7 +113,7 @@ def api_ssl_wrapper(func):
 
 
 class ServiceDeskPluginHelper(object):
-    """Service Desk plugin helper class.
+    """ServiceDesk plugin helper class.
 
     Args:
         object (object): Object class.
@@ -516,7 +516,7 @@ class ServiceDeskPluginHelper(object):
             error_dict = {
                 400: (
                     "Received exit code 400, Bad Request, "
-                    "Verify the Service Desk instance URL provided in "
+                    "Verify the ServiceDesk instance URL provided in "
                     f"the configuration parameters. {logger_msg}"
                 ),
                 401: (
@@ -531,7 +531,7 @@ class ServiceDeskPluginHelper(object):
                 ),
                 404: (
                     "Received exit code 404, Resource not found, "
-                    "Verify the Service Desk instance URL provided in "
+                    "Verify the ServiceDesk instance URL provided in "
                     "the configuration parameters."
                 ),
             }
@@ -592,7 +592,7 @@ class ServiceDeskPluginHelper(object):
         Args:
             configuration (Dict): Configuration parameter dictionary.
             deployment_type (Literal["cloud", "onpremise"]): Deployment type
-                of the Service Desk Plus.
+                of the ServiceDesk Plus.
 
         Returns:
             Tuple: Tuple containing API Base URL and API Token.
@@ -636,7 +636,7 @@ class ServiceDeskPluginHelper(object):
         existing one.
 
         Args:
-            base_url (str): The base URL of the Service Desk Plus API.
+            base_url (str): The base URL of the ServiceDesk Plus API.
             auth_code (str): The authorization code received after
                 authorization.
             refresh_token (str): The refresh token received after
@@ -709,7 +709,7 @@ class ServiceDeskPluginHelper(object):
 
         Args:
             deployment_type (Literal["cloud", "onpremise"]): Deployment type
-                of the Service Desk Plus.
+                of the ServiceDesk Plus.
             storage (Dict): Storage dictionary containing the refresh token.
             configuration (Dict): Configuration parameter dictionary.
             verify (bool): SSL verification flag.
